@@ -13,6 +13,8 @@ No parameters, defaults or saved-state formats changed: sessions made with 1.0.0
 - The level history keeps short peaks on 60 Hz and 120 Hz displays.
 - Auto Gain flushes denormal numbers, so long silences cost no extra CPU on Intel Macs.
 - The latency buffer is sized from the real processing chain, so it is long enough at every sample rate.
+- The Audio Unit offers its sidechain input from the start, so a host that only reads the input count shows it.
+- On macOS, a control's hover highlight clears when the pointer leaves the editor.
 
 ## Formats & requirements
 

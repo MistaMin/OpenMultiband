@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.1 (2026-11-28)
+## 1.0.1 (2026-11-29)
 
 Bug-fix release; no parameters, defaults or saved-state formats changed, so 1.0.0 Beta sessions open unchanged.
 
@@ -13,7 +13,9 @@ Bug-fix release; no parameters, defaults or saved-state formats changed, so 1.0.
 - The level history keeps short peaks on 60 Hz and 120 Hz displays.
 - Auto Gain flushes denormal numbers, so long silences cost no extra CPU on Intel Macs.
 - The latency buffer is sized from the real processing chain, so it is long enough at every sample rate.
-- Builds against OpenPluginSDK 1777483, which carries GoodLookin DRI in its own tree; the separate GoodLookin DRI
+- The Audio Unit offers its sidechain input from the start, so a host that only reads the input count shows it.
+- On macOS, a control's hover highlight clears when the pointer leaves the editor.
+- Builds against OpenPluginSDK 247999b, which carries GoodLookin DRI in its own tree; the separate GoodLookin DRI
   checkout is no longer needed.
 
 ## 1.0.0 Beta (2026-11-25)

@@ -27,6 +27,7 @@ qa/**/seq.txt
 qa/**/ready.txt
 qa/**/*.pid
 qa/**/hide_pid
+qa/**/winlist
 qa/**/reaper.log
 qa/**/load-repro/
 qa/**/reaper-clap-debug*/

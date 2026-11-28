@@ -15,7 +15,7 @@ olm-api = { path = "crates/api" }
 dynamics = { path = "crates/dynamics" }
 dyn-deexpand = { path = "crates/dyn-deexpand" }
 dyn-decompress = { path = "crates/dyn-decompress" }
-# OpenPluginSDK main (1777483) in ../../Dependencies (pinned in scripts/build.sh).
+# OpenPluginSDK main (247999b) in ../../Dependencies (pinned in scripts/build.sh).
 openplugin = { path = "../../Dependencies/OpenPluginSDK/crates/openplugin" }
 # Text measuring for the kit: the GoodLookin DRI in the SDK's tree, the same crate the SDK uses.
 goodlookindri-shell = { path = "../../Dependencies/OpenPluginSDK/crates/goodlookindri/shell" }
