@@ -1,9 +1,20 @@
 # Changelog
 
-## Unreleased
+## 1.0.1 (2026-11-28)
 
-- Builds against OpenPluginSDK 19fac89, which carries GoodLookin DRI in its own tree; the separate GoodLookin DRI
-  checkout is no longer needed. The DRI code is the same as in 1.0.0 Beta.
+Bug-fix release; no parameters, defaults or saved-state formats changed, so 1.0.0 Beta sessions open unchanged.
+
+- A host call with no audio channels no longer breaks the next mono call.
+- A sidechain signal holding NaN or infinite samples no longer freezes or silences a band.
+- Reset (transport restart, offline bounce) now also settles Auto Gain, Delta, the Solo / Mute fades and the key hold,
+  so a bounce after a reset matches a fresh instance.
+- Where two crossover handles have crossed, clicking grabs the handle drawn under the mouse.
+- Closing the editor or losing focus during a Band Link drag ends the host gestures of every linked band.
+- The level history keeps short peaks on 60 Hz and 120 Hz displays.
+- Auto Gain flushes denormal numbers, so long silences cost no extra CPU on Intel Macs.
+- The latency buffer is sized from the real processing chain, so it is long enough at every sample rate.
+- Builds against OpenPluginSDK 1777483, which carries GoodLookin DRI in its own tree; the separate GoodLookin DRI
+  checkout is no longer needed.
 
 ## 1.0.0 Beta (2026-11-25)
 

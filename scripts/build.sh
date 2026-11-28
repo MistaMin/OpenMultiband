@@ -6,7 +6,7 @@ set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SDK="$(cd "$ROOT/../../Dependencies/OpenPluginSDK" && pwd)"
 # GoodLookin DRI comes with the SDK, in its tree (crates/goodlookindri).
-SDK_REV=07f97e1f8fe6a2be3a3cfc2f390f81b01837f077
+SDK_REV=1777483ce87b43f4f24afd4babc9336207df9e76
 
 find_sdk() {
   if [ -n "$1" ] && [ -d "$1" ]; then echo "$1"; return 0; fi

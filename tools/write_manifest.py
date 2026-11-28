@@ -15,10 +15,10 @@ from pathlib import Path
 
 NAME = "OpenMultiband"
 HIGHLIGHTS = [
+    "Bug-fix release: empty host calls, bad sidechain samples, full reset, crossed handles, Band Link drags",
     "1-to-6-band all-pass-matched Linkwitz-Riley crossover (12, 24 or 48 dB/oct)",
     "Decompressor, Gate / Expander, Compressor and De-Expander per band plus global Master Limiter",
     "Band Link adjusts matching controls across all active bands together from any band",
-    "Interactive crossover spectrum, static curve in 4 s level history, 3D spectrum view and seven themes",
     "macOS universal (VST3, AU, CLAP, LV2, AAX), Windows and Linux (VST3, CLAP, LV2)",
 ]
 

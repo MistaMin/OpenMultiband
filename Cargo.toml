@@ -1,7 +1,7 @@
 [package]
 name = "openmultiband"
 description = "OpenMultiband: 1-to-6-band Linkwitz-Riley multiband dynamics (decompressor, gate/expander, compressor, de-expander per band + global limiter) on OpenPluginSDK with GoodLookin DRI"
-version = "1.0.0-beta"
+version = "1.0.1"
 authors = ["Marcos Quirino Deida"]
 edition = "2021"
 license = "MIT"
@@ -15,7 +15,7 @@ olm-api = { path = "crates/api" }
 dynamics = { path = "crates/dynamics" }
 dyn-deexpand = { path = "crates/dyn-deexpand" }
 dyn-decompress = { path = "crates/dyn-decompress" }
-# OpenPluginSDK main (07f97e1) in ../../Dependencies (pinned in scripts/build.sh).
+# OpenPluginSDK main (1777483) in ../../Dependencies (pinned in scripts/build.sh).
 openplugin = { path = "../../Dependencies/OpenPluginSDK/crates/openplugin" }
 # Text measuring for the kit: the GoodLookin DRI in the SDK's tree, the same crate the SDK uses.
 goodlookindri-shell = { path = "../../Dependencies/OpenPluginSDK/crates/goodlookindri/shell" }

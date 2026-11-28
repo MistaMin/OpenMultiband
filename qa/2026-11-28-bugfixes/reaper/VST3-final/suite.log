@@ -1,0 +1,68 @@
+PASS     loads VST3: OpenMultiband (OpenGrid), 596 parameters
+PASS     finite output peak -7.2 dBFS
+PASS     not silent rms -19.6 dBFS
+PASS     deterministic render repeat differs by -240.0 dB
+PASS     editor opens 1080x821, 5.7% animates by itself
+  Input Gain                       audio=ok       visual=ok
+  Output Gain                      audio=ok       visual=ok
+  Zero Latency                     audio=ok       visual=ok
+  Auto Gain                        audio=ok       visual=ok
+  Delta                            audio=ok       visual=ok
+  Bands                            audio=ok       visual=ok
+  Crossover Slope                  audio=ok       visual=ok
+  Crossover 1                      audio=ok       visual=ok
+  Crossover 2                      audio=ok       visual=ok
+  Crossover 3                      audio=ok       visual=ok
+  Crossover 4                      audio=ok       visual=excused
+  Crossover 5                      audio=ok       visual=excused
+  Limiter On                       audio=ok       visual=excused
+  Limiter Threshold                audio=ok       visual=excused
+  Limiter Ceiling                  audio=ok       visual=excused
+  Limiter Attack                   audio=ok       visual=excused
+  Limiter Release                  audio=ok       visual=excused
+  Limiter Stereo Link              audio=ok       visual=ok
+  Limiter Clean                    audio=ok       visual=excused
+  Limiter Bass Hold                audio=ok       visual=excused
+  Limiter Auto Attack              audio=ok       visual=ok
+  Limiter Auto Release             audio=ok       visual=ok
+  Band 1 Gain                      audio=ok       visual=ok
+  Band 1 Solo                      audio=ok       visual=ok
+  Band 1 Mute                      audio=ok       visual=ok
+  Band 1 Bypass                    audio=ok       visual=ok
+  B1 Gate On                       audio=ok       visual=excused
+  B1 Gate Mode                     audio=ok       visual=excused
+  B1 Gate Threshold                audio=ok       visual=excused
+  B1 Gate Range                    audio=ok       visual=excused
+  B1 Comp On                       audio=ok       visual=ok
+  B1 Comp Threshold                audio=ok       visual=ok
+  B1 Comp Ratio                    audio=ok       visual=ok
+  B1 Comp Knee                     audio=ok       visual=excused
+  B1 Comp Attack                   audio=ok       visual=ok
+  B1 Comp Release                  audio=ok       visual=ok
+  B1 Comp Look-Ahead               audio=ok       visual=excused
+  B1 Comp Make-Up                  audio=ok       visual=ok
+  B1 Comp Mix                      audio=ok       visual=ok
+  B1 DeExp On                      audio=ok       visual=excused
+  B1 DeExp Threshold               audio=ok       visual=excused
+  B1 DeExp Ratio                   audio=ok       visual=excused
+  B1 DeExp Range                   audio=ok       visual=excused
+  B1 DeComp On                     audio=ok       visual=excused
+  B1 DeComp Threshold              audio=ok       visual=excused
+  B1 DeComp Ratio                  audio=ok       visual=excused
+  B1 DeComp Range                  audio=ok       visual=excused
+  Band 2 Gain                      audio=ok       visual=excused
+  B2 Comp Threshold                audio=ok       visual=excused
+  Band 3 Gain                      audio=ok       visual=excused
+  B3 Comp Threshold                audio=ok       visual=excused
+  Band 4 Gain                      audio=ok       visual=excused
+  B4 Comp Threshold                audio=ok       visual=excused
+  Band 5 Gain                      audio=ok       visual=excused
+  B5 Comp Threshold                audio=ok       visual=excused
+  Band 6 Gain                      audio=ok       visual=excused
+  B6 Comp Threshold                audio=ok       visual=excused
+  Delta                            audio=ok       visual=ok
+PASS     every parameter changes the sound 
+PASS     every parameter is shown in the GUI 
+PASS     state survives save and reopen 
+PASS     editor reopens 5 close/open cycles
+report: <scratch>/reaper/VST3/report.md
