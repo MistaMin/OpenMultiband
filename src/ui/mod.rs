@@ -487,11 +487,10 @@ pub struct MultibandEditor {
     keys_active: bool,
     canvas: SceneCanvas,
     damage: DamageTracker,
-    tick_key: Option<(usize, u32, u32)>,
+    tick_key: Option<(usize, u32)>,
     spec_fixed: bool,
-    terrain_key: Option<(usize, u32)>,
-    terrain_acc: f32,
-    key_on: bool,
+    key_drawn: std::cell::Cell<bool>,
+    scale_changed: bool,
 }
 
 type LinkDrag = (usize, f32, Vec<(usize, f32)>);
@@ -538,9 +537,8 @@ impl MultibandEditor {
             damage: DamageTracker::new(),
             tick_key: None,
             spec_fixed: false,
-            terrain_key: None,
-            terrain_acc: 0.0,
-            key_on: false,
+            key_drawn: std::cell::Cell::new(false),
+            scale_changed: false,
         };
         e.build();
         e
@@ -1323,7 +1321,9 @@ impl MultibandEditor {
             kit::text_right(s, right, y, &ag, t.dim, 9.0);
             right -= goodlookindri_shell::text::width(&ag, 9.0) + 12.0;
         }
-        if self.shared.as_ref().is_some_and(|sh| sh.key_present()) {
+        let key = self.shared.as_ref().is_some_and(|sh| sh.key_present());
+        self.key_drawn.set(key);
+        if key {
             kit::text_right(s, right, y, "KEY IN", t.ok, 9.0);
         }
 
@@ -1381,6 +1381,8 @@ impl Editor for MultibandEditor {
 
     fn bind(&mut self, state: Option<EditorState>) {
         self.shared = state.and_then(|s| s.downcast::<Shared>().ok());
+        self.tick_key = None;
+        self.damage.add_all();
     }
 
     fn param_changed(&mut self, index: usize, plain: f32) {
@@ -1399,7 +1401,8 @@ impl Editor for MultibandEditor {
 
     fn tick(&mut self, dt: f32) {
         let Some(sh) = self.shared.clone() else { return };
-        let mut changed = false;
+        let mut changed = self.scale_changed;
+        self.scale_changed = false;
         let key_now = sh.key_present();
         let written_before = self.terrain.written;
         let snap = (self.band_live, self.band_summary, self.lim_live, self.meters, self.auto_gain_db);
@@ -1442,8 +1445,8 @@ impl Editor for MultibandEditor {
         self.auto_gain_db = sh.auto_gain_db();
         let sr = sh.sample_rate();
         let head = sh.tap_head();
-        let tick_key = (head, sr.to_bits(), dt.to_bits());
-        if self.tick_key != Some(tick_key) || !self.spec_fixed {
+        let key = (head, sr.to_bits());
+        if self.tick_key != Some(key) || !self.spec_fixed {
             for (c, tap) in self.taps.iter_mut().enumerate() {
                 sh.read_tap(c, tap);
             }
@@ -1453,34 +1456,14 @@ impl Editor for MultibandEditor {
             self.mb_spec[0].update(a, Some(b), sr, dt);
             self.mb_spec[1].update(c, Some(d), sr, dt);
             let same = |x: &[f32], y: &[f32]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits());
-            self.spec_fixed = same(&before0, &self.mb_spec[0].db) && same(&before1, &self.mb_spec[1].db);
-            self.tick_key = Some(tick_key);
-            changed |= !self.spec_fixed;
+            let same0 = same(&before0, &self.mb_spec[0].db);
+            let same1 = same(&before1, &self.mb_spec[1].db);
+            // dt >= 1 ms falls >= 0.04 dB, far above rounding from -120 up, so unchanged means every band is at its level and no dt can move it.
+            self.spec_fixed = dt >= 0.001 && same0 && same1;
+            self.tick_key = Some(key);
+            changed |= !(same0 && same1);
         }
-        self.terrain_acc += dt.max(0.0);
-        if self.terrain_acc >= 1.0 / view3d::ROW_HZ {
-            self.terrain_acc = (self.terrain_acc - 1.0 / view3d::ROW_HZ).min(1.0 / view3d::ROW_HZ);
-            let row = if self.terrain_key == Some((head, sr.to_bits())) {
-                // Same samples and rate as the row before: these spectra keep no history, so the row is the same.
-                self.terrain.rows.back().copied().expect("rows")
-            } else {
-                let [a, b, c, d] = &self.taps;
-                self.terrain.spec[0].update(a, Some(b), sr, dt);
-                self.terrain.spec[1].update(c, Some(d), sr, dt);
-                let smooth = |db: &[f32]| -> [f32; view3d::BANDS3] {
-                    std::array::from_fn(|k| {
-                        let at = |d: isize| db[(k as isize + d).clamp(0, view3d::BANDS3 as isize - 1) as usize];
-                        // Same as view3d::norm (dB -90..-12).
-                        (((at(-2) + 4.0 * at(-1) + 6.0 * at(0) + 4.0 * at(1) + at(2)) / 16.0 + 90.0) / 78.0).clamp(0.0, 1.0)
-                    })
-                };
-                self.terrain_key = Some((head, sr.to_bits()));
-                (smooth(&self.terrain.spec[0].db), smooth(&self.terrain.spec[1].db))
-            };
-            self.terrain.rows.pop_front();
-            self.terrain.rows.push_back(row);
-            self.terrain.written += 1;
-        }
+        self.terrain.feed(&self.taps, sr, dt);
 
         let (pin, pout) = sh.take_peaks();
         let fall = 24.0 * dt;
@@ -1495,8 +1478,7 @@ impl Editor for MultibandEditor {
         changed |= snap.3.iter().flatten().zip(self.meters.iter().flatten()).any(|(a, b)| a.to_bits() != b.to_bits());
         changed |= snap.4.to_bits() != self.auto_gain_db.to_bits();
         changed |= self.view3d && written_before != self.terrain.written;
-        changed |= key_now != self.key_on;
-        self.key_on = key_now;
+        changed |= key_now != self.key_drawn.get();
         if !changed {
             return;
         }
@@ -1510,6 +1492,7 @@ impl Editor for MultibandEditor {
 
     fn render(&mut self, scale: f32) -> Frame<'_> {
         self.sync();
+        let drawn_scale = openplugin::dri::goodlookindri::hardware::device_scale();
         if self.view3d {
             self.update_terrain_image(scale);
         }
@@ -1566,6 +1549,9 @@ impl Editor for MultibandEditor {
         let damage = self.damage.pending();
         let frame = self.canvas.frame_damaged(scale, h, |dl| dl.append(layer), |dl| dl.append(live), damage);
         self.damage.clear();
+        if openplugin::dri::goodlookindri::hardware::device_scale() != drawn_scale {
+            self.scale_changed = true;
+        }
         frame
     }
 
@@ -2340,6 +2326,61 @@ mod tests {
                 out.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, *px as u8]);
             }
             std::fs::write(format!("{dir}/{name}-{scale:.0}x.ppm"), out).expect("write");
+        }
+    }
+
+    #[test]
+    fn resting_spectra_ignore_changing_dt() {
+        let shared = Arc::new(Shared::default());
+        let mut e = MultibandEditor::new(EditorHost::detached());
+        e.bind(Some(shared.clone() as EditorState));
+        let sr = 48_000.0f32;
+        let pre: Vec<f32> = (0..512).map(|i| 0.5 * (i as f32 * 0.05).sin()).collect();
+        let post = pre.clone();
+        shared.push_taps([&pre[..], &pre[..]], [&post[..], &post[..]]);
+        let dt0 = 1.0 / 30.0;
+        let mut rest = false;
+        for _ in 0..600 {
+            e.tick(dt0);
+            e.damage.clear();
+            if e.spec_fixed {
+                rest = true;
+                break;
+            }
+        }
+        assert!(rest, "spectra never reached rest");
+        let taps = e.taps.clone();
+        let [a, b, c, d] = &taps;
+        let mut full: [analyser::Spectrum; 2] =
+            std::array::from_fn(|_| analyser::Spectrum::new(MB_SPEC_SIZE, MB_SPEC_BINS, FREQ_MIN, FREQ_MAX));
+        full[0].update(a, Some(b), sr, 0.0);
+        full[1].update(c, Some(d), sr, 0.0);
+        for dt in [0.031f32, 0.036, 0.0, 0.1] {
+            e.tick(dt);
+            assert!(e.damage.pending().is_some_and(|r| r.is_empty()), "tick with dt {dt} reported damage at rest");
+            full[0].update(a, Some(b), sr, dt);
+            full[1].update(c, Some(d), sr, dt);
+            for i in 0..MB_SPEC_BINS {
+                assert_eq!(e.mb_spec[0].db[i].to_bits(), full[0].db[i].to_bits(), "L band {i} dt {dt}");
+                assert_eq!(e.mb_spec[1].db[i].to_bits(), full[1].db[i].to_bits(), "R band {i} dt {dt}");
+            }
+        }
+        // Binding another Shared with the same tap head and rate must read its samples, not the old ones.
+        let shared2 = Arc::new(Shared::default());
+        let pre2: Vec<f32> = (0..512).map(|i| 0.25 * (i as f32 * 0.21).cos()).collect();
+        let post2 = pre2.clone();
+        shared2.push_taps([&pre2[..], &pre2[..]], [&post2[..], &post2[..]]);
+        e.bind(Some(shared2.clone() as EditorState));
+        e.tick(dt0);
+        let taps2 = e.taps.clone();
+        let [a2, b2, c2, d2] = &taps2;
+        let before = full[0].db.clone();
+        full[0].update(a2, Some(b2), sr, dt0);
+        full[1].update(c2, Some(d2), sr, dt0);
+        assert!(before.iter().zip(&full[0].db).any(|(x, y)| x.to_bits() != y.to_bits()), "second Shared samples did not change the spectrum");
+        for i in 0..MB_SPEC_BINS {
+            assert_eq!(e.mb_spec[0].db[i].to_bits(), full[0].db[i].to_bits(), "bound L band {i}");
+            assert_eq!(e.mb_spec[1].db[i].to_bits(), full[1].db[i].to_bits(), "bound R band {i}");
         }
     }
 }
