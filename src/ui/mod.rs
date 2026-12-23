@@ -487,6 +487,11 @@ pub struct MultibandEditor {
     keys_active: bool,
     canvas: SceneCanvas,
     damage: DamageTracker,
+    tick_key: Option<(usize, u32, u32)>,
+    spec_fixed: bool,
+    terrain_key: Option<(usize, u32)>,
+    terrain_acc: f32,
+    key_on: bool,
 }
 
 type LinkDrag = (usize, f32, Vec<(usize, f32)>);
@@ -531,6 +536,11 @@ impl MultibandEditor {
             keys_active: true,
             canvas: SceneCanvas::new(WIDTH as f32, HEIGHT as f32),
             damage: DamageTracker::new(),
+            tick_key: None,
+            spec_fixed: false,
+            terrain_key: None,
+            terrain_acc: 0.0,
+            key_on: false,
         };
         e.build();
         e
@@ -1389,6 +1399,18 @@ impl Editor for MultibandEditor {
 
     fn tick(&mut self, dt: f32) {
         let Some(sh) = self.shared.clone() else { return };
+        let mut changed = false;
+        let key_now = sh.key_present();
+        let written_before = self.terrain.written;
+        let snap = (self.band_live, self.band_summary, self.lim_live, self.meters, self.auto_gain_db);
+        fn roll(d: &mut VecDeque<f32>, v: f32, changed: &mut bool) {
+            // A push leaves the trace as it was only when every value in it already is the new one.
+            if !*changed && d.iter().any(|x| x.to_bits() != v.to_bits()) {
+                *changed = true;
+            }
+            d.pop_front();
+            d.push_back(v);
+        }
         self.hist_acc += dt.max(0.0);
         let pushes = ((self.hist_acc * HIST_HZ) as usize).min(4);
         self.hist_acc = (self.hist_acc - pushes as f32 / HIST_HZ).min(1.0 / HIST_HZ);
@@ -1402,10 +1424,8 @@ impl Editor for MultibandEditor {
                 self.band_live[b][si] = l;
                 let g = if l.gain[0].abs() >= l.gain[1].abs() { l.gain[0] } else { l.gain[1] };
                 for _ in 0..pushes {
-                    self.band_trace[b][si].pop_front();
-                    self.band_trace[b][si].push_back(if l.active { g } else { 0.0 });
-                    self.band_level[b][si].pop_front();
-                    self.band_level[b][si].push_back(if l.active { l.level[0].max(l.level[1]) } else { -200.0 });
+                    roll(&mut self.band_trace[b][si], if l.active { g } else { 0.0 }, &mut changed);
+                    roll(&mut self.band_level[b][si], if l.active { l.level[0].max(l.level[1]) } else { -200.0 }, &mut changed);
                 }
             }
         }
@@ -1415,27 +1435,70 @@ impl Editor for MultibandEditor {
         let ll = self.lim_live;
         let lg = if ll.gain[0].abs() >= ll.gain[1].abs() { ll.gain[0] } else { ll.gain[1] };
         for _ in 0..pushes {
-            self.lim_trace.pop_front();
-            self.lim_trace.push_back(if ll.active { lg } else { 0.0 });
-            self.lim_level.pop_front();
-            self.lim_level.push_back(if ll.active { ll.level[0].max(ll.level[1]) } else { -200.0 });
+            roll(&mut self.lim_trace, if ll.active { lg } else { 0.0 }, &mut changed);
+            roll(&mut self.lim_level, if ll.active { ll.level[0].max(ll.level[1]) } else { -200.0 }, &mut changed);
         }
 
         self.auto_gain_db = sh.auto_gain_db();
-        for (c, tap) in self.taps.iter_mut().enumerate() {
-            sh.read_tap(c, tap);
-        }
         let sr = sh.sample_rate();
-        let [a, b, c, d] = &self.taps;
-        self.mb_spec[0].update(a, Some(b), sr, dt);
-        self.mb_spec[1].update(c, Some(d), sr, dt);
-        self.terrain.feed(&self.taps, sr, dt);
+        let head = sh.tap_head();
+        let tick_key = (head, sr.to_bits(), dt.to_bits());
+        if self.tick_key != Some(tick_key) || !self.spec_fixed {
+            for (c, tap) in self.taps.iter_mut().enumerate() {
+                sh.read_tap(c, tap);
+            }
+            let before0 = self.mb_spec[0].db.clone();
+            let before1 = self.mb_spec[1].db.clone();
+            let [a, b, c, d] = &self.taps;
+            self.mb_spec[0].update(a, Some(b), sr, dt);
+            self.mb_spec[1].update(c, Some(d), sr, dt);
+            let same = |x: &[f32], y: &[f32]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits());
+            self.spec_fixed = same(&before0, &self.mb_spec[0].db) && same(&before1, &self.mb_spec[1].db);
+            self.tick_key = Some(tick_key);
+            changed |= !self.spec_fixed;
+        }
+        self.terrain_acc += dt.max(0.0);
+        if self.terrain_acc >= 1.0 / view3d::ROW_HZ {
+            self.terrain_acc = (self.terrain_acc - 1.0 / view3d::ROW_HZ).min(1.0 / view3d::ROW_HZ);
+            let row = if self.terrain_key == Some((head, sr.to_bits())) {
+                // Same samples and rate as the row before: these spectra keep no history, so the row is the same.
+                self.terrain.rows.back().copied().expect("rows")
+            } else {
+                let [a, b, c, d] = &self.taps;
+                self.terrain.spec[0].update(a, Some(b), sr, dt);
+                self.terrain.spec[1].update(c, Some(d), sr, dt);
+                let smooth = |db: &[f32]| -> [f32; view3d::BANDS3] {
+                    std::array::from_fn(|k| {
+                        let at = |d: isize| db[(k as isize + d).clamp(0, view3d::BANDS3 as isize - 1) as usize];
+                        // Same as view3d::norm (dB -90..-12).
+                        (((at(-2) + 4.0 * at(-1) + 6.0 * at(0) + 4.0 * at(1) + at(2)) / 16.0 + 90.0) / 78.0).clamp(0.0, 1.0)
+                    })
+                };
+                self.terrain_key = Some((head, sr.to_bits()));
+                (smooth(&self.terrain.spec[0].db), smooth(&self.terrain.spec[1].db))
+            };
+            self.terrain.rows.pop_front();
+            self.terrain.rows.push_back(row);
+            self.terrain.written += 1;
+        }
 
         let (pin, pout) = sh.take_peaks();
         let fall = 24.0 * dt;
         for c in 0..2 {
             self.meters[0][c] = to_db(pin[c]).max(self.meters[0][c] - fall);
             self.meters[1][c] = to_db(pout[c]).max(self.meters[1][c] - fall);
+        }
+        let bits = |l: &Live| (l.gain[0].to_bits(), l.gain[1].to_bits(), l.level[0].to_bits(), l.level[1].to_bits(), l.active);
+        changed |= snap.0.iter().flatten().zip(self.band_live.iter().flatten()).any(|(a, b)| bits(a) != bits(b));
+        changed |= snap.1.iter().zip(&self.band_summary).any(|(a, b)| a.gain_db.to_bits() != b.gain_db.to_bits() || a.level_db.to_bits() != b.level_db.to_bits());
+        changed |= bits(&snap.2) != bits(&self.lim_live);
+        changed |= snap.3.iter().flatten().zip(self.meters.iter().flatten()).any(|(a, b)| a.to_bits() != b.to_bits());
+        changed |= snap.4.to_bits() != self.auto_gain_db.to_bits();
+        changed |= self.view3d && written_before != self.terrain.written;
+        changed |= key_now != self.key_on;
+        self.key_on = key_now;
+        if !changed {
+            return;
         }
         self.damage.add_all();
     }
