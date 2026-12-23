@@ -38,54 +38,95 @@ fn k_weighting(sr: f64) -> ([f64; 5], [f64; 5]) {
     (s1, s2)
 }
 
+/// Left and right, the same IEEE operation on both (never fused).
 #[derive(Clone, Copy, Default)]
-struct Biquad {
-    c: [f64; 5],
-    z: [f64; 2],
+struct Lane([f64; 2]);
+
+impl Lane {
+    #[inline(always)]
+    fn of(v: f64) -> Lane {
+        Lane([v, v])
+    }
+    #[inline(always)]
+    fn new(l: f64, r: f64) -> Lane {
+        Lane([l, r])
+    }
+    /// Zero where the magnitude is under 1e-30 (a NaN stays).
+    #[inline(always)]
+    fn flush(self) -> Lane {
+        Lane(self.0.map(flush_z))
+    }
 }
 
-impl Biquad {
-    fn run(&mut self, x: f64) -> f64 {
-        let [b0, b1, b2, a1, a2] = self.c;
-        let y = b0 * x + self.z[0];
-        self.z[0] = b1 * x - a1 * y + self.z[1];
-        self.z[1] = b2 * x - a2 * y;
-        // Flush denormals: in silence the state decays into them and x86 slows down badly.
-        for z in &mut self.z {
-            if z.abs() < 1e-30 {
-                *z = 0.0;
-            }
-        }
-        y
+/// Denormal flush: zero where the magnitude is under 1e-30 (a NaN stays).
+fn flush_z(z: f64) -> f64 {
+    if z.abs() < 1e-30 {
+        0.0
+    } else {
+        z
+    }
+}
+
+impl std::ops::Mul for Lane {
+    type Output = Lane;
+    #[inline(always)]
+    fn mul(self, o: Lane) -> Lane {
+        Lane([self.0[0] * o.0[0], self.0[1] * o.0[1]])
+    }
+}
+
+impl std::ops::Add for Lane {
+    type Output = Lane;
+    #[inline(always)]
+    fn add(self, o: Lane) -> Lane {
+        Lane([self.0[0] + o.0[0], self.0[1] + o.0[1]])
+    }
+}
+
+impl std::ops::Sub for Lane {
+    type Output = Lane;
+    #[inline(always)]
+    fn sub(self, o: Lane) -> Lane {
+        Lane([self.0[0] - o.0[0], self.0[1] - o.0[1]])
     }
 }
 
 /// K-weighted power of a stereo signal, averaged.
 #[derive(Clone, Copy, Default)]
 struct Power {
-    filters: [[Biquad; 2]; 2],
+    c: [[Lane; 5]; 2],
+    z: [[Lane; 2]; 2],
     avg: f64,
 }
 
 impl Power {
     fn new(sr: f64) -> Self {
         let (s1, s2) = k_weighting(sr);
-        let f = [Biquad { c: s1, z: [0.0; 2] }, Biquad { c: s2, z: [0.0; 2] }];
-        Self { filters: [f, f], avg: 0.0 }
+        Self { c: [s1.map(Lane::of), s2.map(Lane::of)], z: Default::default(), avg: 0.0 }
     }
 
-    fn feed(&mut self, l: f32, r: f32, coef: f64) {
-        let mut sum = 0.0;
-        for (c, x) in [l, r].into_iter().enumerate() {
-            let [a, b] = &mut self.filters[c];
-            let x = if x.is_finite() { f64::from(x) } else { 0.0 }; // ST-2: NaN would freeze the gain
-            let y = b.run(a.run(x));
-            sum += y * y;
+    fn feed(&mut self, l: &[f32], r: &[f32], coef: f64) {
+        let mut z = self.z;
+        for (&l, &r) in l.iter().zip(r) {
+            let ok = |x: f32| if x.is_finite() { f64::from(x) } else { 0.0 }; // ST-2: NaN would freeze the gain
+            let mut x = Lane::new(ok(l), ok(r));
+            for (c, zs) in self.c.iter().zip(z.iter_mut()) {
+                let [b0, b1, b2, a1, a2] = *c;
+                let y = b0 * x + zs[0];
+                let z0 = b1 * x - a1 * y + zs[1];
+                let z1 = b2 * x - a2 * y;
+                zs[0] = z0.flush();
+                zs[1] = z1.flush();
+                x = y;
+            }
+            let xx = x * x;
+            let sum = 0.0 + xx.0[0] + xx.0[1];
+            self.avg += (sum - self.avg) * coef;
+            if self.avg < 1e-30 {
+                self.avg = 0.0;
+            }
         }
-        self.avg += (sum - self.avg) * coef;
-        if self.avg < 1e-30 {
-            self.avg = 0.0;
-        }
+        self.z = z;
     }
 }
 
@@ -120,9 +161,7 @@ impl AutoGain {
 
     /// The plugin's input before the input gain: the loudness matched.
     pub fn feed_raw(&mut self, l: &[f32], r: &[f32]) {
-        for (&a, &b) in l.iter().zip(r) {
-            self.raw.feed(a, b, self.avg_coef);
-        }
+        self.raw.feed(l, r, self.avg_coef);
     }
 
     /// Turns the output into what is heard, in place.
@@ -134,9 +173,7 @@ impl AutoGain {
 
     /// The output whose loudness is matched (with Delta on: the output before the difference).
     pub fn feed_out(&mut self, l: &[f32], r: &[f32]) {
-        for (&a, &b) in l.iter().zip(r.iter()) {
-            self.out.feed(a, b, self.avg_coef);
-        }
+        self.out.feed(l, r, self.avg_coef);
     }
 
     /// Applies the matching gain, in place.
