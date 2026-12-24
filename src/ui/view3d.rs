@@ -3,11 +3,13 @@
 //! front edge. Rendered into a cached image at 10 Hz so intermediate 30 Hz frames just copy it.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use openplugin::dri::goodlookindri::color::Color as C;
-use openplugin::dri::goodlookindri::scene::{Point, Rect, Scene};
+use openplugin::dri::goodlookindri::scene::{Cmd, Point, Rect, Scene};
 
 use super::{analyser, kit, raster, MultibandEditor, DISPLAY, WIDTH, HEIGHT};
+use crate::{MAX_SPLITS, P_XOVER_BASE};
 
 pub const BANDS3: usize = 72;
 pub const SPEC3_SIZE: usize = 8192;
@@ -154,30 +156,245 @@ impl Terrain {
             })
         };
         let row = (smooth(&self.spec[0].db), smooth(&self.spec[1].db));
-        self.rows.pop_front();
-        self.rows.push_back(row);
-        self.written += 1;
+        let unchanged = self.rows.iter().all(|r| {
+            r.0.iter().zip(row.0.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+                && r.1.iter().zip(row.1.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+        });
+        if !unchanged {
+            self.rows.pop_front();
+            self.rows.push_back(row);
+            self.written += 1;
+        }
         true
     }
 }
 
-#[derive(Default)]
 pub struct TerrainImage {
     made_for: Option<(u64, u32, u64)>,
+    static_for: Option<(u32, u64)>,
+    static_px: Vec<u32>,
+    scene: Option<Scene>,
+    fast: TerrainFast,
+    px: Option<Arc<[u32]>>,
+    layer_img: Option<Arc<openplugin::dri::goodlookindri::scene::Image>>,
     fb: Option<goodlookindri_shell::raster::Framebuffer>,
-    pub img: Option<std::sync::Arc<openplugin::dri::goodlookindri::scene::Image>>,
+    /// None while the picture sits in the canvas's cached static layer; Some while it must be
+    /// drawn over that layer in the live scene (the canvas layer was built for an older picture).
+    pub img: Option<Arc<openplugin::dri::goodlookindri::scene::Image>>,
+}
+
+impl Default for TerrainImage {
+    fn default() -> Self {
+        Self { made_for: None, static_for: None, static_px: Vec::new(), scene: None, fast: TerrainFast::default(), px: None, layer_img: None, fb: None, img: None }
+    }
+}
+
+/// Exact replay of the terrain's opaque solid rectangles and strokes, straight into the
+/// framebuffer: the same IEEE operations in the same order as goodlookindri-shell's raster.rs,
+/// visiting only pixels whose coverage can be above zero. Everything else goes to the SDK.
+#[derive(Default)]
+struct TerrainFast {
+    xs: Vec<f32>,
+    d: Vec<f32>,
+    cov: Vec<f32>,
+    sp: Vec<Point>,
+    slow: Scene,
+}
+
+#[inline(always)]
+fn blend_px(dst: &mut u32, r: f32, g: f32, b: f32, a: f32) {
+    let d = *dst;
+    let mix = |s: f32, d: u32| (d as f32 + (s - d as f32) * a).round() as u32;
+    *dst = (mix(r, (d >> 16) & 255) << 16) | (mix(g, (d >> 8) & 255) << 8) | mix(b, d & 255);
+}
+
+impl TerrainFast {
+    fn replay(&mut self, fb: &mut goodlookindri_shell::raster::Framebuffer, scene: &Scene, s: f32) {
+        if self.xs.len() != fb.width {
+            self.xs = (0..fb.width).map(|x| x as f32 + 0.5).collect();
+            self.d = vec![f32::MAX; fb.width];
+            self.cov = vec![0.0; fb.width];
+        }
+        for cmd in &scene.cmds {
+            match cmd {
+                Cmd::FillRect { rect, top, bottom, .. }
+                    if top == bottom && (top.0 >> 24) == 0xff && [rect.x, rect.y, rect.w, rect.h].iter().all(|v| v.is_finite()) =>
+                {
+                    self.flush(fb, s);
+                    self.fill_rect(fb, *rect, *top, s);
+                }
+                Cmd::StrokePoly { pts, color, width, closed: false }
+                    if (color.0 >> 24) == 0xff && pts.len() >= 2 && pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) =>
+                {
+                    self.flush(fb, s);
+                    self.stroke(fb, pts, *color, *width, s);
+                }
+                _ => self.slow.cmds.push(cmd.clone()),
+            }
+        }
+        self.flush(fb, s);
+    }
+
+    fn flush(&mut self, fb: &mut goodlookindri_shell::raster::Framebuffer, s: f32) {
+        if !self.slow.cmds.is_empty() {
+            fb.replay(&self.slow, s);
+            self.slow.cmds.clear();
+        }
+    }
+
+    fn fill_rect(&mut self, fb: &mut goodlookindri_shell::raster::Framebuffer, r: Rect, color: C, s: f32) {
+        let (x, y, w, h) = (r.x * s, r.y * s, r.w * s, r.h * s);
+        let (cx, cy, hx, hy) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
+        let (mut x0, mut x1) = (((x.floor() as i64) - 1).max(0) as usize, ((((x + w).ceil() as i64) + 1).max(0) as usize).min(fb.width));
+        let (y0, y1) = (((y.floor() as i64) - 1).max(0) as usize, ((((y + h).ceil() as i64) + 1).max(0) as usize).min(fb.height));
+        while x0 < x1 && (self.xs[x0] - cx).abs() - hx >= 0.5 {
+            x0 += 1;
+        }
+        while x1 > x0 && (self.xs[x1 - 1] - cx).abs() - hx >= 0.5 {
+            x1 -= 1;
+        }
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let (cr, cg, cb) = (((color.0 >> 16) & 255) as f32, ((color.0 >> 8) & 255) as f32, (color.0 & 255) as f32);
+        let rgb = color.0 & 0x00ff_ffff;
+        let mut deep: Option<bool> = None;
+        for yy in y0..y1 {
+            let py = yy as f32 + 0.5;
+            let qy = (py - cy).abs() - hy;
+            if qy >= 0.5 {
+                continue;
+            }
+            let row = yy * fb.width;
+            let dst = &mut fb.pixels[row + x0..row + x1];
+            if qy <= -0.5 {
+                if deep.is_none() {
+                    let mut full = true;
+                    for (k, &px) in self.xs[x0..x1].iter().enumerate() {
+                        let qx = (px - cx).abs() - hx;
+                        let (ox, oy) = (qx.max(0.0), qy.max(0.0));
+                        let d = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0);
+                        let cov = (0.5 - d).clamp(0.0, 1.0);
+                        self.cov[x0 + k] = cov;
+                        full &= cov == 1.0;
+                    }
+                    deep = Some(full);
+                }
+                if deep == Some(true) {
+                    dst.fill(rgb);
+                } else {
+                    for (p, &cov) in dst.iter_mut().zip(&self.cov[x0..x1]) {
+                        if cov > 0.0 {
+                            blend_px(p, cr, cg, cb, cov);
+                        }
+                    }
+                }
+            } else {
+                for (p, &px) in dst.iter_mut().zip(&self.xs[x0..x1]) {
+                    let qx = (px - cx).abs() - hx;
+                    let (ox, oy) = (qx.max(0.0), qy.max(0.0));
+                    let d = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0);
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_px(p, cr, cg, cb, cov);
+                    }
+                }
+            }
+        }
+    }
+
+    fn stroke(&mut self, fb: &mut goodlookindri_shell::raster::Framebuffer, pts: &[Point], color: C, width: f32, s: f32) {
+        let hw = (width * s).max(1.0) * 0.5;
+        self.sp.clear();
+        self.sp.extend(pts.iter().map(|p| p.mul(s)));
+        let mut bb = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for p in &self.sp {
+            bb = [bb[0].min(p.x), bb[1].min(p.y), bb[2].max(p.x), bb[3].max(p.y)];
+        }
+        let x0 = ((((bb[0] - hw).floor() as i64) - 1).max(0) as usize).min(fb.width);
+        let x1 = (((((bb[2] + hw).ceil() as i64) + 1).max(0)) as usize).min(fb.width);
+        let y0 = ((((bb[1] - hw).floor() as i64) - 1).max(0) as usize).min(fb.height);
+        let y1 = (((((bb[3] + hw).ceil() as i64) + 1).max(0)) as usize).min(fb.height);
+        let (cr, cg, cb) = (((color.0 >> 16) & 255) as f32, ((color.0 >> 8) & 255) as f32, (color.0 & 255) as f32);
+        let reach = hw + 0.5 + 0.02;
+        for yy in y0..y1 {
+            let py = yy as f32 + 0.5;
+            let (mut lo, mut hi) = (usize::MAX, 0usize);
+            for k in 0..self.sp.len() - 1 {
+                let (a, b) = (self.sp[k], self.sp[k + 1]);
+                let (vx, vy) = (b.x - a.x, b.y - a.y);
+                if a.y.min(b.y) - reach > py || a.y.max(b.y) + reach < py {
+                    continue;
+                }
+                let (mut t0, mut t1) = (0.0f32, 1.0f32);
+                if vy.abs() > 1e-3 {
+                    let (u, v) = ((py - reach - a.y) / vy, (py + reach - a.y) / vy);
+                    (t0, t1) = (u.min(v).max(0.0), u.max(v).min(1.0));
+                    if t0 > t1 {
+                        continue;
+                    }
+                }
+                let (u, v) = (a.x + vx * t0, a.x + vx * t1);
+                let xa = (((u.min(v) - reach - 0.6).floor() as i64).max(x0 as i64) as usize).min(x1);
+                let xb = ((((u.max(v) + reach + 0.6).ceil() as i64) + 1).max(0).min(x1 as i64)) as usize;
+                if xa >= xb {
+                    continue;
+                }
+                (lo, hi) = (lo.min(xa), hi.max(xb));
+                let l2 = vx * vx + vy * vy;
+                let wy = py - a.y;
+                // Squared distances: sqrt is monotone and correctly rounded, so sqrt(min s) is
+                // bit-identical to min(sqrt s) and saves one sqrt per segment per pixel.
+                if l2 > 0.0 {
+                    let wyvy = wy * vy;
+                    for (d, &px) in self.d[xa..xb].iter_mut().zip(&self.xs[xa..xb]) {
+                        let wx = px - a.x;
+                        let t = ((wx * vx + wyvy) / l2).clamp(0.0, 1.0);
+                        let (dx, dy) = (wx - vx * t, wy - vy * t);
+                        let e = dx * dx + dy * dy;
+                        *d = if e < *d { e } else { *d };
+                    }
+                } else {
+                    for (d, &px) in self.d[xa..xb].iter_mut().zip(&self.xs[xa..xb]) {
+                        let wx = px - a.x;
+                        let e = wx * wx + wy * wy;
+                        *d = if e < *d { e } else { *d };
+                    }
+                }
+            }
+            if lo >= hi {
+                continue;
+            }
+            let row = yy * fb.width;
+            for (p, d) in fb.pixels[row + lo..row + hi].iter_mut().zip(&mut self.d[lo..hi]) {
+                let cov = (0.5 - ((*d).sqrt() - hw)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    blend_px(p, cr, cg, cb, cov);
+                }
+                *d = f32::MAX;
+            }
+        }
+    }
 }
 
 impl MultibandEditor {
     pub(super) fn update_terrain_image(&mut self, scale: f32) {
         let mut xhash = (self.theme as u64) | ((self.panel.map_or(0, |p| p + 1) as u64) << 8) | ((self.active_bands() as u64) << 16);
-        for f in self.sorted_xovers() {
+        let splits = self.active_bands().saturating_sub(1).min(MAX_SPLITS);
+        let mut xs = [0.0f32; MAX_SPLITS];
+        for (k, x) in xs.iter_mut().take(splits).enumerate() {
+            *x = self.values[P_XOVER_BASE + k];
+        }
+        xs[..splits].sort_by(|a, b| a.total_cmp(b));
+        for f in &xs[..splits] {
             xhash = xhash.wrapping_mul(31).wrapping_add(f.to_bits() as u64);
         }
         let want = (self.terrain.written, scale.to_bits(), xhash);
-        if self.terrain_img.made_for == Some(want) && self.terrain_img.img.is_some() {
+        if self.terrain_img.made_for == Some(want) && self.terrain_img.layer_img.is_some() {
             return;
         }
+        let same_static = self.terrain_img.made_for.is_some_and(|m| m.1 == want.1 && m.2 == want.2);
+        self.damage.add_all();
         let (w, h) = ((WIDTH as f32 * scale).round() as usize, (HEIGHT as f32 * scale).round() as usize);
         let (x0, y0) = ((DISPLAY.0 * scale).round() as usize, (DISPLAY.1 * scale).round() as usize);
         let (dw, dh) = ((DISPLAY.2 * scale).round() as usize, (DISPLAY.3 * scale).round() as usize);
@@ -185,35 +402,85 @@ impl MultibandEditor {
             Some(fb) if fb.width == w && fb.height == h => fb,
             _ => goodlookindri_shell::raster::Framebuffer::new(w, h),
         };
-        // Clear only the display slice of the offscreen buffer (4x fewer pixels than clearing the whole window).
-        let bg = self.t().panel.0 & 0x00ff_ffff;
-        for row in fb.pixels[y0 * w..].chunks_mut(w).take(dh) {
-            row[x0..x0 + dw].fill(bg);
-        }
         openplugin::dri::goodlookindri::hardware::set_device_scale(scale);
-        let mut sc = Scene::new();
-        self.paint_3d_layer(&mut sc);
-        self.paint_3d_terrain(&mut sc);
-        fb.replay(&sc, scale);
-        let mut px = Vec::with_capacity(dw * dh);
-        for row in fb.pixels[y0 * w..].chunks(w).take(dh) {
-            px.extend(row[x0..x0 + dw].iter().map(|p| p | 0xff00_0000));
+        let static_key = (scale.to_bits(), xhash);
+        if self.terrain_img.static_for != Some(static_key) || self.terrain_img.static_px.len() != dw * dh {
+            // Clear only the display slice of the offscreen buffer (4x fewer pixels than clearing the whole window).
+            let bg = self.t().panel.0 & 0x00ff_ffff;
+            for row in fb.pixels[y0 * w..].chunks_mut(w).take(dh) {
+                row[x0..x0 + dw].fill(bg);
+            }
+            let mut sc = Scene::new();
+            self.paint_3d_static(&mut sc);
+            fb.replay(&sc, scale);
+            let px = &mut self.terrain_img.static_px;
+            px.clear();
+            px.reserve(dw * dh);
+            for row in fb.pixels[y0 * w..].chunks(w).take(dh) {
+                px.extend_from_slice(&row[x0..x0 + dw]);
+            }
+            self.terrain_img.static_for = Some(static_key);
+        } else {
+            for (j, row) in fb.pixels[y0 * w..].chunks_mut(w).take(dh).enumerate() {
+                row[x0..x0 + dw].copy_from_slice(&self.terrain_img.static_px[j * dw..(j + 1) * dw]);
+            }
         }
-        self.terrain_img.img = Some(std::sync::Arc::new(openplugin::dri::goodlookindri::scene::Image::new(dw as u32, dh as u32, px)));
+        let mut sc = self.terrain_img.scene.take().unwrap_or_default();
+        sc.clear();
+        self.paint_3d_terrain(&mut sc);
+        self.terrain_img.fast.replay(&mut fb, &sc, scale);
+        self.terrain_img.scene = Some(sc);
+        self.terrain_img.img = None;
+        self.terrain_img.layer_img = None;
+        if self.terrain_img.px.as_ref().is_none_or(|p| p.len() != dw * dh || Arc::strong_count(p) != 1) {
+            self.terrain_img.px = Some(vec![0u32; dw * dh].into());
+        }
+        let px = Arc::get_mut(self.terrain_img.px.as_mut().unwrap()).unwrap();
+        let mut k = 0;
+        for row in fb.pixels[y0 * w..].chunks(w).take(dh) {
+            for &p in &row[x0..x0 + dw] {
+                px[k] = p | 0xff00_0000;
+                k += 1;
+            }
+        }
+        let buf = self.terrain_img.px.as_ref().unwrap().clone();
+        let img = Arc::new(openplugin::dri::goodlookindri::scene::Image::new(dw as u32, dh as u32, buf));
+        // A scale or theme/panel/crossover change also changes the canvas layer key, so the new
+        // picture can go into that layer; a row change alone does not, so it is drawn live over it.
+        // Only an opaque whole-pixel blit may go in the layer: a live picture over an old layer
+        // picture must cover every pixel it replaces.
+        let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+        let opaque = scale.is_finite()
+            && (0.25..=4.0).contains(&scale)
+            && [DISPLAY.0, DISPLAY.1, DISPLAY.2, DISPLAY.3].iter().all(|v| whole(*v * scale));
+        self.terrain_img.img = if !same_static && opaque { None } else { Some(img.clone()) };
+        self.terrain_img.layer_img = Some(img);
         self.terrain_img.fb = Some(fb);
         self.terrain_img.made_for = Some(want);
     }
 
     pub(super) fn paint_3d_terrain_cached(&self, s: &mut Scene) {
         match &self.terrain_img.img {
-            Some(img) if self.terrain_img.made_for.is_some_and(|m| m.0 == self.terrain.written) => {
+            Some(img) => {
                 s.image(img, Rect::new(DISPLAY.0, DISPLAY.1, DISPLAY.2, DISPLAY.3), 1.0);
             }
-            _ => self.paint_3d_terrain(s),
+            None => {
+                if self.terrain_img.layer_img.is_none() {
+                    self.paint_3d_terrain(s);
+                }
+            }
         }
     }
 
     pub(super) fn paint_3d_layer(&self, s: &mut Scene) {
+        if let Some(img) = &self.terrain_img.layer_img {
+            s.image(img, Rect::new(DISPLAY.0, DISPLAY.1, DISPLAY.2, DISPLAY.3), 1.0);
+            return;
+        }
+        self.paint_3d_static(s);
+    }
+
+    fn paint_3d_static(&self, s: &mut Scene) {
         let t = self.t();
         let wl = well(t);
         kit::plot(s, t, DISPLAY);
