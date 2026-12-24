@@ -14,6 +14,7 @@
 pub mod analyser;
 pub mod kit;
 pub mod raster;
+mod fast;
 pub mod theme;
 mod view3d;
 
@@ -486,6 +487,7 @@ pub struct MultibandEditor {
     modifiers: Modifiers,
     keys_active: bool,
     canvas: SceneCanvas,
+    fast: fast::Fast,
     damage: DamageTracker,
 }
 
@@ -530,6 +532,7 @@ impl MultibandEditor {
             modifiers: Modifiers::NONE,
             keys_active: true,
             canvas: SceneCanvas::new(WIDTH as f32, HEIGHT as f32),
+            fast: fast::Fast::new(),
             damage: DamageTracker::new(),
         };
         e.build();
@@ -1496,12 +1499,18 @@ impl Editor for MultibandEditor {
                 | (u64::from(focused_param == Some(cell.param)) << 3);
             mix(flags);
         }
+        // The scenes are built before this frame sets the device scale: kit::columns reads the last one.
+        let (s, w, fh) = fast::frame_size(scale);
+        let rebuild = !self.fast.layer_ready(h, s, w, fh);
         let mut layer = Scene::new();
-        self.paint_layer(&mut layer);
+        if rebuild {
+            self.paint_layer(&mut layer);
+        }
         let mut live = Scene::new();
         self.paint_live(&mut live);
+        let painted = if rebuild { Some(self.canvas.frame(scale, |dl| dl.append(layer)).pixels) } else { None };
         let damage = self.damage.pending();
-        let frame = self.canvas.frame_damaged(scale, h, |dl| dl.append(layer), |dl| dl.append(live), damage);
+        let frame = self.fast.frame(h, scale, painted, live, damage);
         self.damage.clear();
         frame
     }

@@ -1,0 +1,589 @@
+//! The editor's frame, painted as `SceneCanvas::frame_damaged` paints it: the static layer is kept, and
+//! a damaged frame restores the layer inside each damage rectangle and replays the live scene clipped
+//! to it. Curves and solid rectangles, most of a live frame, are rasterised here with the SDK's
+//! arithmetic; every other command goes to `Framebuffer::replay`, in order.
+
+use goodlookindri_shell::raster::Framebuffer;
+use openplugin::core::editor::DamageRect;
+use openplugin::core::Frame;
+use openplugin::dri::goodlookindri::color::Color;
+use openplugin::dri::goodlookindri::scene::{Cmd, FontId, Point, Rect, Scene};
+use openplugin::dri::goodlookindri::{draw, hardware};
+use std::sync::Mutex;
+
+/// The SDK's limits on damage: rectangles drawn one by one, and the share of the frame above which a
+/// full repaint is cheaper.
+const MAX_PIXEL_RECTS: usize = 6;
+const FULL_SHARE: f64 = 0.6;
+/// The clip around a damage rectangle reaches this far past it, in device pixels.
+const CLIP_SLACK: f32 = 0.01;
+/// The most pixels a frame may have.
+const MAX_PIXELS: f32 = 64.0 * 1024.0 * 1024.0;
+
+/// The SDK's paint lock is private: this one serialises the frames that set the global scale.
+static PAINT: Mutex<()> = Mutex::new(());
+
+/// A damage rectangle in device pixels: x0, y0, x1, y1.
+type PixelRect = (usize, usize, usize, usize);
+
+/// The scale a frame is drawn at, and its size in pixels (`SceneCanvas::begin`).
+pub fn frame_size(scale: f32) -> (f32, usize, usize) {
+    let (width, height) = (super::WIDTH as f32, super::HEIGHT as f32);
+    let scale = if scale.is_finite() {
+        scale.clamp(0.25, 4.0)
+    } else {
+        2.0
+    };
+    let scale = scale.min((MAX_PIXELS / (width * height).max(1.0)).sqrt());
+    (
+        scale,
+        (width * scale).round().max(1.0) as usize,
+        (height * scale).round().max(1.0) as usize,
+    )
+}
+
+/// The frame the editor shows, and what it keeps from the frame before.
+pub struct Fast {
+    /// The frame, as the last one left it: a damaged frame changes only the damage.
+    fb: Framebuffer,
+    /// The static layer, as `SceneCanvas` painted it.
+    still: Vec<u32>,
+    /// The key, width, height and scale bits the layer was painted for.
+    layer_for: Option<(u64, usize, usize, u32)>,
+    /// The last frame completed; a damaged frame builds on it.
+    layered: bool,
+    /// The 1 px ring around a damage rectangle, as it was before that rectangle's replay.
+    ring: Vec<(usize, u32)>,
+    /// The centre of each device column, `x + 0.5`.
+    xs: Vec<f32>,
+    /// Per column of the rectangle being filled, the x offset from its centre, less its half width.
+    qx: Vec<f32>,
+    /// Per column of the row being stroked, the least squared distance to a segment so far.
+    dd: Vec<f32>,
+    /// The font in effect at the next command; each replay starts at the default.
+    font: FontId,
+    /// Commands for `Framebuffer::replay`, in order, since the last hand-off.
+    batch: Scene,
+    /// Scratch for a curve's scaled points.
+    pts: Vec<Point>,
+}
+
+impl Fast {
+    pub fn new() -> Self {
+        Self {
+            fb: Framebuffer::new(1, 1),
+            still: Vec::new(),
+            layer_for: None,
+            layered: false,
+            ring: Vec::new(),
+            xs: Vec::new(),
+            qx: Vec::new(),
+            dd: Vec::new(),
+            font: FontId::DEFAULT,
+            batch: Scene::new(),
+            pts: Vec::new(),
+        }
+    }
+
+    /// Whether the layer is valid for this key, scale and size, so it need not be painted again.
+    pub fn layer_ready(&self, key: u64, scale: f32, w: usize, h: usize) -> bool {
+        self.layer_for == Some((key, w, h, scale.to_bits()))
+    }
+
+    /// The frame, with `live` drawn over the layer. `layer` holds the layer's pixels when it was painted
+    /// for this frame (because `layer_ready` was false); `damage` is what changed since the last frame.
+    pub fn frame(
+        &mut self,
+        key: u64,
+        scale: f32,
+        layer: Option<&[u32]>,
+        live: Scene,
+        damage: Option<&[DamageRect]>,
+    ) -> Frame<'_> {
+        let _paint = PAINT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (s, w, h) = frame_size(scale);
+        // SceneCanvas::begin: the scale this frame is drawn at, for whatever reads it next.
+        draw::set_knob_scale(s);
+        hardware::set_device_scale(s);
+        if (self.fb.width, self.fb.height) != (w, h) {
+            self.fb = Framebuffer::new(w, h);
+            self.xs = (0..w).map(|x| x as f32 + 0.5).collect();
+            self.dd = vec![f32::MAX; w];
+        }
+        let rebuilt = layer.is_some();
+        if let Some(px) = layer {
+            self.layered = false;
+            self.still.clear();
+            self.still.extend_from_slice(px);
+            self.fb.pixels.copy_from_slice(px);
+            self.layer_for = Some((key, w, h, s.to_bits()));
+        }
+        let partial = match damage {
+            Some(rects) if !rebuilt && self.layered => pixel_rects(rects, s, w, h),
+            _ => None,
+        };
+        match partial {
+            Some(rects) => {
+                if !rects.is_empty() {
+                    self.paint_rects(&rects, &live, s);
+                }
+            }
+            None => {
+                if !rebuilt {
+                    self.fb.pixels.copy_from_slice(&self.still);
+                }
+                self.run(&live.cmds, s, [0, w, 0, h], None);
+            }
+        }
+        self.layered = true;
+        Frame::new(&self.fb.pixels, w, h)
+    }
+
+    /// Restores the layer under each rectangle and replays `live` inside it, as `SceneCanvas::replay_in`.
+    fn paint_rects(&mut self, rects: &[PixelRect], live: &Scene, s: f32) {
+        let (width, height) = (self.fb.width, self.fb.height);
+        for &(x0, y0, x1, y1) in rects {
+            for y in y0..y1 {
+                let row = y * width;
+                self.fb.pixels[row + x0..row + x1].copy_from_slice(&self.still[row + x0..row + x1]);
+            }
+            self.ring.clear();
+            for y in y0.saturating_sub(1)..(y1 + 1).min(height) {
+                for x in x0.saturating_sub(1)..(x1 + 1).min(width) {
+                    if x < x0 || x >= x1 || y < y0 || y >= y1 {
+                        self.ring
+                            .push((y * width + x, self.fb.pixels[y * width + x]));
+                    }
+                }
+            }
+            self.run(
+                &live.cmds,
+                s,
+                [x0, x1, y0, y1],
+                Some(&clip_cmd((x0, y0, x1, y1), s)),
+            );
+            for &(i, v) in &self.ring {
+                self.fb.pixels[i] = v;
+            }
+        }
+    }
+
+    /// Paints `cmds` over `region` (x0, x1, y0, y1): curves and rectangles here, the rest through
+    /// `Framebuffer::replay`. `clip` is the damage clip around the region, if there is one.
+    fn run(&mut self, cmds: &[Cmd], s: f32, region: [usize; 4], clip: Option<&Cmd>) {
+        self.font = FontId::DEFAULT;
+        let mut clips = 0usize;
+        for cmd in cmds {
+            match cmd {
+                Cmd::StrokePoly {
+                    pts,
+                    color,
+                    width,
+                    closed: false,
+                } if clips == 0
+                    && pts.len() >= 2
+                    && width.is_finite()
+                    && pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) =>
+                {
+                    self.flush(s, clip);
+                    let mut scaled = std::mem::take(&mut self.pts);
+                    scaled.clear();
+                    scaled.extend(pts.iter().map(|p| p.mul(s)));
+                    self.stroke(&scaled, *color, *width, s, region);
+                    self.pts = scaled;
+                }
+                Cmd::FillRect {
+                    rect, top, bottom, ..
+                } if clips == 0 && top == bottom && finite(rect) => {
+                    self.flush(s, clip);
+                    self.fill(*rect, 0.0, *top, s, region);
+                }
+                Cmd::FillRoundRect {
+                    rect,
+                    radius,
+                    top,
+                    bottom,
+                    ..
+                } if clips == 0 && top == bottom && finite(rect) && radius.is_finite() => {
+                    self.flush(s, clip);
+                    self.fill(*rect, *radius, *top, s, region);
+                }
+                other => {
+                    match other {
+                        Cmd::ClipRound { .. } => clips += 1,
+                        Cmd::PopClip => clips = clips.saturating_sub(1),
+                        Cmd::Font(f) => self.font = *f,
+                        _ => {}
+                    }
+                    self.push(other.clone());
+                }
+            }
+        }
+        self.flush(s, clip);
+    }
+
+    /// Queues a command for `Framebuffer::replay`, first giving the replay the font in effect.
+    fn push(&mut self, cmd: Cmd) {
+        if self.batch.cmds.is_empty()
+            && self.font != FontId::DEFAULT
+            && !matches!(cmd, Cmd::Font(_))
+        {
+            self.batch.cmds.push(Cmd::Font(self.font));
+        }
+        self.batch.cmds.push(cmd);
+    }
+
+    /// Hands the queued commands to `Framebuffer::replay`, inside `clip` when there is one.
+    fn flush(&mut self, s: f32, clip: Option<&Cmd>) {
+        if self.batch.cmds.is_empty() {
+            return;
+        }
+        if let Some(clip) = clip {
+            self.batch.cmds.insert(0, clip.clone());
+            self.batch.cmds.push(Cmd::PopClip);
+        }
+        self.fb.replay(&self.batch, s);
+        self.batch.cmds.clear();
+    }
+
+    /// The pixels the SDK's loops visit for the device box `bb`, cut to `region`; `None` when there are none.
+    fn span(&self, bb: [f32; 4], region: [usize; 4]) -> Option<[usize; 4]> {
+        let (x0, x1, y0, y1) = draw_range(bb, self.fb.width, self.fb.height);
+        let span = [
+            x0.max(region[0]),
+            x1.min(region[1]),
+            y0.max(region[2]),
+            y1.min(region[3]),
+        ];
+        (span[0] < span[1] && span[2] < span[3]).then_some(span)
+    }
+
+    /// An open polyline in device pixels (`pts` already scaled), as the SDK's `poly_dist(..) - hw` per pixel.
+    /// The least squared distance is taken and square-rooted once: sqrt is monotone, so this is the same value.
+    fn stroke(&mut self, pts: &[Point], color: Color, width: f32, s: f32, region: [usize; 4]) {
+        let hw = half_width(width, s);
+        let [bx0, by0, bx1, by1] = points_box(pts);
+        let Some([x0, x1, y0, y1]) = self.span([bx0 - hw, by0 - hw, bx1 + hw, by1 + hw], region)
+        else {
+            return;
+        };
+        // A pixel centre farther than hw + 0.5 from a segment is uncovered; the 0.1 px beyond that covers rounding.
+        let reach = hw + 0.6;
+        // A squared distance this large has a root past hw + 0.5, so the pixel is uncovered.
+        let far = (hw + 0.51) * (hw + 0.51);
+        let (col, alpha) = (rgb(color), color.alpha_f());
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let (mut lo, mut hi) = (x1, x0);
+            for seg in pts.windows(2) {
+                let (a, b) = (seg[0], seg[1]);
+                if py < a.y.min(b.y) - reach || py > a.y.max(b.y) + reach {
+                    continue;
+                }
+                // Pixel columns whose centres lie within reach of the segment's x extent.
+                let xa = ((a.x.min(b.x) - reach).floor().max(x0 as f32) as usize).min(x1);
+                let xb = ((a.x.max(b.x) + reach).ceil().min(x1 as f32).max(0.0) as usize).max(xa);
+                if xa >= xb {
+                    continue;
+                }
+                lo = lo.min(xa);
+                hi = hi.max(xb);
+                let (vx, vy) = (b.x - a.x, b.y - a.y);
+                let l2 = vx * vx + vy * vy;
+                let wy = py - a.y;
+                let wyvy = wy * vy;
+                for (d2, &px) in self.dd[xa..xb].iter_mut().zip(&self.xs[xa..xb]) {
+                    // The SDK's projection t, clamped to [0, 1]: when the clamp decides, t is exactly 0 or 1.
+                    let wx = px - a.x;
+                    let num = wx * vx + wyvy;
+                    let (dx, dy) = if l2 <= 0.0 || num <= 0.0 {
+                        (wx, wy)
+                    } else if num >= l2 {
+                        (wx - vx, wy - vy)
+                    } else {
+                        let t = num / l2;
+                        (wx - vx * t, wy - vy * t)
+                    };
+                    *d2 = d2.min(dx * dx + dy * dy);
+                }
+            }
+            if lo >= hi {
+                continue;
+            }
+            let row = y * self.fb.width;
+            for x in lo..hi {
+                let v = self.dd[x];
+                self.dd[x] = f32::MAX;
+                if v >= far {
+                    continue;
+                }
+                let d = v.sqrt() - hw;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    blend(&mut self.fb.pixels[row + x], col, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// A rectangle of one colour, `radius` in scene units, as the SDK's `sd_round` per pixel. The
+    /// damage clip reaches 0.01 px past the rectangle, so inside a region its coverage is exactly 1.
+    fn fill(&mut self, rect: Rect, radius: f32, color: Color, s: f32, region: [usize; 4]) {
+        let (x, y, w, h) = (rect.x * s, rect.y * s, rect.w * s, rect.h * s);
+        let (cx, cy, hx, hy) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
+        let r = (radius * s).min(hx).min(hy).max(0.0);
+        let Some([x0, x1, y0, y1]) = self.span([x, y, x + w, y + h], region) else {
+            return;
+        };
+        let (col, alpha, word) = (rgb(color), color.alpha_f(), color.0 & 0x00ff_ffff);
+        self.qx.clear();
+        self.qx
+            .extend(self.xs[x0..x1].iter().map(|px| (px - cx).abs() - (hx - r)));
+        let n = self.qx.len();
+        // qx falls then rises across the columns (V-shaped), so the columns whose pixels are inside the
+        // box form one run around the least value, and bisection on each side finds it.
+        let m = (0..n)
+            .min_by(|&a, &b| self.qx[a].total_cmp(&self.qx[b]))
+            .unwrap_or(0);
+        let qxs = &self.qx;
+        for yi in y0..y1 {
+            let qy = ((yi as f32 + 0.5) - cy).abs() - (hy - r);
+            let start = yi * self.fb.width + x0;
+            let row = &mut self.fb.pixels[start..start + n];
+            let inside = |k: usize| {
+                let q = qxs[k];
+                q <= 0.0 && qy <= 0.0 && q.max(qy) - r <= -0.5
+            };
+            // Inside the box the coverage is exactly 1: an opaque run is a plain fill.
+            let (mut a, mut b) = (0, 0);
+            if alpha == 1.0 && inside(m) {
+                let (mut lo, mut hi) = (0, m);
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if inside(mid) {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                a = lo;
+                let (mut lo, mut hi) = (m + 1, n);
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if inside(mid) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                b = lo;
+                row[a..b].fill(word);
+            }
+            for k in (0..a).chain(b..n) {
+                cover(&mut row[k], qxs[k], qy, r, col, alpha, word);
+            }
+        }
+    }
+}
+
+/// One pixel of a rectangle or rounded rectangle: the SDK's `sd_round` coverage, then its blend.
+#[inline(always)]
+fn cover(p: &mut u32, qx: f32, qy: f32, r: f32, col: [f32; 3], alpha: f32, word: u32) {
+    // Both offsets inside the box: the SDK's root is +0, so its distance is max(qx, qy) - r.
+    let d = if qx <= 0.0 && qy <= 0.0 {
+        qx.max(qy) - r
+    } else {
+        let (ox, oy) = (qx.max(0.0), qy.max(0.0));
+        (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+    };
+    let cov = (0.5 - d).clamp(0.0, 1.0);
+    if cov == 1.0 && alpha == 1.0 {
+        *p = word;
+    } else if cov > 0.0 {
+        blend(p, col, alpha * cov);
+    }
+}
+
+/// `damage` in device pixels: rounded outwards, cut to the frame, merged where they touch. `None` when a
+/// full repaint is cheaper: a rectangle is not finite, there are many, or they cover most of the frame.
+fn pixel_rects(
+    damage: &[DamageRect],
+    scale: f32,
+    width: usize,
+    height: usize,
+) -> Option<Vec<PixelRect>> {
+    let mut out: Vec<PixelRect> = Vec::new();
+    for d in damage {
+        if !d.is_finite() {
+            return None;
+        }
+        let x0 = (d.x * scale).floor().clamp(0.0, width as f32) as usize;
+        let y0 = (d.y * scale).floor().clamp(0.0, height as f32) as usize;
+        let x1 = ((d.x + d.w) * scale).ceil().clamp(0.0, width as f32) as usize;
+        let y1 = ((d.y + d.h) * scale).ceil().clamp(0.0, height as f32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let mut r = (x0, y0, x1, y1);
+        while let Some(i) = out
+            .iter()
+            .position(|o| r.0 <= o.2 && o.0 <= r.2 && r.1 <= o.3 && o.1 <= r.3)
+        {
+            let o = out.swap_remove(i);
+            r = (r.0.min(o.0), r.1.min(o.1), r.2.max(o.2), r.3.max(o.3));
+        }
+        out.push(r);
+    }
+    let area: usize = out.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
+    if out.len() > MAX_PIXEL_RECTS || area as f64 > FULL_SHARE * (width * height) as f64 {
+        return None;
+    }
+    // A stable order, so the same damage always paints the same way.
+    out.sort_unstable();
+    Some(out)
+}
+
+/// The clip `SceneCanvas` puts around a damage rectangle: device pixels in, scene units out.
+fn clip_cmd((x0, y0, x1, y1): PixelRect, s: f32) -> Cmd {
+    Cmd::ClipRound {
+        rect: Rect::new(
+            (x0 as f32 - CLIP_SLACK) / s,
+            (y0 as f32 - CLIP_SLACK) / s,
+            ((x1 - x0) as f32 + 2.0 * CLIP_SLACK) / s,
+            ((y1 - y0) as f32 + 2.0 * CLIP_SLACK) / s,
+        ),
+        radius: 0.0,
+    }
+}
+
+/// The pixels the SDK's loops visit for a device box: one pixel of slack on each side, inside the frame.
+fn draw_range(bb: [f32; 4], w: usize, h: usize) -> (usize, usize, usize, usize) {
+    let x0 = ((bb[0].floor() as i64) - 1).max(0) as usize;
+    let y0 = ((bb[1].floor() as i64) - 1).max(0) as usize;
+    let x1 = (((bb[2].ceil() as i64) + 1).max(0) as usize).min(w);
+    let y1 = (((bb[3].ceil() as i64) + 1).max(0) as usize).min(h);
+    (x0, x1, y0, y1)
+}
+
+/// The half width of a stroke in device pixels, at least half a pixel: the SDK's `hw`.
+fn half_width(width: f32, s: f32) -> f32 {
+    (width * s).max(1.0) * 0.5
+}
+
+fn points_box(pts: &[Point]) -> [f32; 4] {
+    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for p in pts {
+        b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
+    }
+    b
+}
+
+fn finite(r: &Rect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()
+}
+
+fn rgb(c: Color) -> [f32; 3] {
+    [c.r() as f32, c.g() as f32, c.b() as f32]
+}
+
+/// Source-over of `col` at `a` (alpha times coverage) onto one opaque pixel: the SDK's `blend`.
+#[inline(always)]
+fn blend(dst: &mut u32, col: [f32; 3], a: f32) {
+    if a <= 0.0 {
+        return;
+    }
+    let v = *dst;
+    *dst = (channel(col[0], (v >> 16) & 255, a) << 16)
+        | (channel(col[1], (v >> 8) & 255, a) << 8)
+        | channel(col[2], v & 255, a);
+}
+
+/// `f32::round` of a value in 0..=255, by truncation and a half test: the same result, and cheaper on x86_64.
+#[inline(always)]
+fn channel(s: f32, d: u32, a: f32) -> u32 {
+    let d = d as f32;
+    let v = d + (s - d) * a;
+    let t = v as u32;
+    t + u32::from(v - t as f32 >= 0.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openplugin::dri::goodlookindri::color::Color as C;
+    use openplugin::dri::SceneCanvas;
+
+    /// The static layer: a gradient ground, a box and a legend.
+    fn layer() -> Scene {
+        let mut s = Scene::new();
+        let (w, h) = (super::super::WIDTH as f32, super::super::HEIGHT as f32);
+        s.fill_rect(Rect::new(0.0, 0.0, w, h), C(0xff1c_2a36), C(0xff0c_1218), true);
+        s.fill_round(Rect::new(12.0, 12.0, 200.0, 60.0), 10.0, C(0xff33_4a5c), C(0xff33_4a5c), false);
+        s.text(Point::new(24.0, 40.0), "LAYER", C(0xffd0_d8e0), 14.0, false);
+        s
+    }
+
+    /// The moving parts of one step: curves, boxes, a gradient, a closed outline, a clipped curve and a line.
+    fn live(step: u32) -> Scene {
+        let t = step as f32 * 2.5;
+        let curve: Vec<Point> = (0..60)
+            .map(|i| {
+                let x = i as f32 * 6.5 + 0.3;
+                Point::new(x + t, 60.0 + 30.0 * ((x + t) * 0.05).sin())
+            })
+            .collect();
+        let mut s = Scene::new();
+        s.stroke_poly(curve.clone(), C(0x80ff_c040), 1.7, false);
+        s.stroke_poly(curve, C(0xffff_ffff), 0.5, false);
+        s.fill_rect(Rect::new(20.0 + t, 120.0, 60.0, 14.0), C(0xff30_a0ff), C(0xff30_a0ff), false);
+        s.fill_rect(Rect::new(100.0, 120.0, 60.0, 14.0), C(0xc0ff_0000), C(0xc0ff_0000), false);
+        s.fill_rect(Rect::new(180.0, 120.0, 60.0, 14.0), C(0xff00_0000), C(0xff80_8080), true);
+        s.fill_round(Rect::new(20.0, 150.0, 50.0, 30.0), 9.0, C(0xffe0_e0e0), C(0xffe0_e0e0), false);
+        s.fill_round(Rect::new(90.0, 150.0, 50.0, 30.0), 40.0, C(0x90e0_e0e0), C(0x90e0_e0e0), false);
+        let tri = vec![Point::new(160.0, 150.0), Point::new(200.0, 150.0), Point::new(180.0, 185.0)];
+        s.stroke_poly(tri, C(0xff00_ff00), 2.0, true);
+        s.clip_round(Rect::new(220.0, 140.0, 80.0, 40.0), 6.0);
+        s.stroke_poly(vec![Point::new(214.0, 175.0), Point::new(310.0, 135.0)], C(0xffff_00ff), 3.0, false);
+        s.pop_clip();
+        s.line(Point::new(330.0, 150.0), Point::new(380.0, 190.0), C(0xff00_ffff), 1.0);
+        s.text(Point::new(40.0, 230.0), format!("STEP {step}"), C(0xffff_ffff), 14.0, false);
+        s
+    }
+
+    /// `Fast` frames equal `SceneCanvas::frame_damaged` bit for bit: a first frame, damage of each kind,
+    /// a new layer key, and a new scale.
+    #[test]
+    fn frames_equal_scene_canvas_bit_for_bit() {
+        const A: DamageRect = DamageRect::new(20.0, 30.0, 50.0, 40.0);
+        const B: DamageRect = DamageRect::new(10.3, 5.5, 89.4, 60.2);
+        const D: DamageRect = DamageRect::new(150.0, 100.0, 30.6, 20.2);
+        const ALL: DamageRect = DamageRect::new(0.0, 0.0, 1.0e4, 1.0e4);
+        // (scale, layer key, live step, damage); None repaints the whole frame.
+        let steps: [(f32, u64, u32, Option<&[DamageRect]>); 8] = [
+            (1.0, 1, 0, None),
+            (1.0, 1, 1, Some(&[A])),
+            (1.0, 1, 2, Some(&[B, D])),
+            (1.0, 1, 3, Some(&[])),
+            (1.0, 2, 4, None),
+            (1.0, 2, 5, Some(&[ALL])),
+            (1.5, 2, 6, Some(&[A])),
+            (1.5, 2, 7, Some(&[B])),
+        ];
+        let (cw, ch) = (super::super::WIDTH as f32, super::super::HEIGHT as f32);
+        let (mut expect_canvas, mut layer_canvas) = (SceneCanvas::new(cw, ch), SceneCanvas::new(cw, ch));
+        let mut fast = Fast::new();
+        for (i, &(scale, key, step, damage)) in steps.iter().enumerate() {
+            let (s, w, h) = frame_size(scale);
+            let painted = (!fast.layer_ready(key, s, w, h))
+                .then(|| layer_canvas.frame(scale, |dl| dl.append(layer())).pixels.to_vec());
+            let got = fast.frame(key, scale, painted.as_deref(), live(step), damage).pixels.to_vec();
+            let expected = expect_canvas
+                .frame_damaged(scale, key, |dl| dl.append(layer()), |dl| dl.append(live(step)), damage)
+                .pixels
+                .to_vec();
+            assert!(got == expected, "step {i} (scale {scale}, key {key}): Fast differs from SceneCanvas");
+        }
+    }
+}
