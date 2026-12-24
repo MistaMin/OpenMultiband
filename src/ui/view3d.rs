@@ -192,6 +192,7 @@ impl Default for TerrainImage {
 /// Exact replay of the terrain's opaque solid rectangles and strokes, straight into the
 /// framebuffer: the same IEEE operations in the same order as goodlookindri-shell's raster.rs,
 /// visiting only pixels whose coverage can be above zero. Everything else goes to the SDK.
+/// Exact only for ordinary coordinates: a finite point near 1e9 differs in the column range.
 #[derive(Default)]
 struct TerrainFast {
     xs: Vec<f32>,
@@ -393,7 +394,11 @@ impl MultibandEditor {
         if self.terrain_img.made_for == Some(want) && self.terrain_img.layer_img.is_some() {
             return;
         }
-        let same_static = self.terrain_img.made_for.is_some_and(|m| m.1 == want.1 && m.2 == want.2);
+        let drawn = |bits: u32| {
+            let v = f32::from_bits(bits);
+            if v.is_finite() { v.clamp(0.25, 4.0) } else { 2.0 }
+        };
+        let same_static = self.terrain_img.made_for.is_some_and(|m| drawn(m.1) == drawn(want.1) && m.2 == want.2);
         self.damage.add_all();
         let (w, h) = ((WIDTH as f32 * scale).round() as usize, (HEIGHT as f32 * scale).round() as usize);
         let (x0, y0) = ((DISPLAY.0 * scale).round() as usize, (DISPLAY.1 * scale).round() as usize);
@@ -600,6 +605,28 @@ impl MultibandEditor {
             let right = DISPLAY.0 + DISPLAY.2 - 6.0;
             s.fill_round(Rect::new(right - w - 5.0, b - 6.5, w + 10.0, 13.0), 3.0, wl.bg, wl.bg, true);
             kit::text_right(s, right, b, &tag, wl.text, 8.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ui::MultibandEditor;
+    use openplugin::core::{Editor, EditorHost};
+
+    #[test]
+    fn clamped_scale_changes_keep_the_3d_picture() {
+        for (from, to) in [(5.0f32, 4.0f32), (8.0, 4.0), (4.0, 5.0), (0.2, 0.25), (0.25, 0.2)] {
+            let mut e = MultibandEditor::new(EditorHost::detached());
+            e.set_view3d(true);
+            let _ = e.render(from);
+            let got = e.render(to);
+            let mut fresh = MultibandEditor::new(EditorHost::detached());
+            fresh.set_view3d(true);
+            let want = fresh.render(to);
+            assert_eq!((got.width, got.height), (want.width, want.height), "{from}->{to}");
+            let diff = got.pixels.iter().zip(want.pixels).filter(|(a, b)| a != b).count();
+            assert_eq!(diff, 0, "{from}->{to}: {diff} pixels differ");
         }
     }
 }
