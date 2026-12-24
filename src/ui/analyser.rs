@@ -4,40 +4,73 @@
 #![allow(dead_code)] // the pages' toolbox: not every page uses every piece
 
 use std::f32::consts::PI;
+use std::sync::OnceLock;
+
+/// The bit reversal swaps and, stage after stage, the twiddles of one size.
+struct Plan {
+    swaps: Vec<(u32, u32)>,
+    sin: Vec<f32>,
+    cos: Vec<f32>,
+}
+
+fn plan(n: usize) -> &'static Plan {
+    static PLANS: [OnceLock<Plan>; 32] = [const { OnceLock::new() }; 32];
+    PLANS[n.trailing_zeros() as usize].get_or_init(|| {
+        let mut p = Plan { swaps: Vec::new(), sin: Vec::new(), cos: Vec::new() };
+        let mut j = 0;
+        for i in 1..n {
+            let mut bit = n >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j |= bit;
+            if i < j {
+                p.swaps.push((i as u32, j as u32));
+            }
+        }
+        let mut len = 2;
+        while len <= n {
+            let step = -2.0 * PI / len as f32;
+            for k in 0..len / 2 {
+                // Both in one block, or Apple's __sincosf_stret becomes sinf + cosf: other bits.
+                let (s, c) = std::hint::black_box((step * k as f32).sin_cos());
+                p.sin.push(s);
+                p.cos.push(c);
+            }
+            len <<= 1;
+        }
+        p
+    })
+}
 
 /// In-place radix-2 FFT of `re` + i`im` (length a power of two).
 pub fn fft(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     debug_assert!(n.is_power_of_two() && im.len() == n);
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
+    if n < 2 {
+        return;
     }
-    let mut len = 2;
-    while len <= n {
-        let step = -2.0 * PI / len as f32;
-        // Twiddle loop outside: each sin_cos then serves every block of this stage.
-        for k in 0..len / 2 {
-            let (s, c) = (step * k as f32).sin_cos();
-            for start in (0..n).step_by(len) {
-                let (a, b) = (start + k, start + k + len / 2);
-                let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
+    let p = plan(n);
+    for &(i, j) in &p.swaps {
+        re.swap(i as usize, j as usize);
+        im.swap(i as usize, j as usize);
+    }
+    let mut half = 1;
+    while half < n {
+        let (sin, cos) = (&p.sin[half - 1..2 * half - 1], &p.cos[half - 1..2 * half - 1]);
+        for (re, im) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+            let (ra, rb) = re.split_at_mut(half);
+            let (ia, ib) = im.split_at_mut(half);
+            for ((((ra, rb), ia), ib), (&s, &c)) in ra.iter_mut().zip(rb).zip(ia).zip(ib).zip(sin.iter().zip(cos)) {
+                let (tr, ti) = (*rb * c - *ib * s, *rb * s + *ib * c);
+                *rb = *ra - tr;
+                *ib = *ia - ti;
+                *ra += tr;
+                *ia += ti;
             }
         }
-        len <<= 1;
+        half *= 2;
     }
 }
 
@@ -53,6 +86,9 @@ pub struct Spectrum {
     im: Vec<f32>,
     smooth: f32,
     decay_db_s: f32,
+    bins: (f32, Vec<(usize, usize)>),
+    last: Vec<f32>,
+    level: Vec<f32>,
 }
 
 pub const SPECTRUM_FLOOR: f32 = -120.0;
@@ -61,7 +97,7 @@ impl Spectrum {
     pub fn new(size: usize, bands: usize, lo: f32, hi: f32) -> Self {
         let size = size.next_power_of_two();
         let window = (0..size).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / size as f32).cos()).collect();
-        Self { lo, hi, db: vec![SPECTRUM_FLOOR; bands], window, re: vec![0.0; size], im: vec![0.0; size], smooth: 6.0, decay_db_s: 40.0 }
+        Self { lo, hi, db: vec![SPECTRUM_FLOOR; bands], window, re: vec![0.0; size], im: vec![0.0; size], smooth: 6.0, decay_db_s: 40.0, bins: (f32::NAN, Vec::new()), last: Vec::new(), level: Vec::new() }
     }
 
     /// No peak hold: every update reads the newest window as it is (for comparing two spectra).
@@ -81,35 +117,64 @@ impl Spectrum {
         let size = self.re.len();
         let take = left.len().min(size);
         let off = left.len() - take;
-        for i in 0..size {
-            let s = if i < size - take {
-                0.0
-            } else {
-                let j = off + i - (size - take);
-                match right {
-                    Some(r) => 0.5 * (left[j] + r.get(j).copied().unwrap_or(0.0)),
-                    None => left[j],
+        self.im.fill(0.0);
+        match right {
+            Some(r) if take == size && r.len() >= left.len() => {
+                for (((re, w), l), r) in self.re.iter_mut().zip(&self.window).zip(&left[off..]).zip(&r[off..]) {
+                    *re = 0.5 * (l + r) * w;
                 }
-            };
-            self.re[i] = s * self.window[i];
-            self.im[i] = 0.0;
+            }
+            _ => {
+                for i in 0..size {
+                    let s = if i < size - take {
+                        0.0
+                    } else {
+                        let j = off + i - (size - take);
+                        match right {
+                            Some(r) => 0.5 * (left[j] + r.get(j).copied().unwrap_or(0.0)),
+                            None => left[j],
+                        }
+                    };
+                    self.re[i] = s * self.window[i];
+                }
+            }
         }
+        // Same rate and windowed bits mean the FFT and every band level are identical; only the decay moves db.
+        let same = self.bins.0 == sample_rate && self.last.len() == size && self.last.iter().zip(&self.re).fold(0, |d, (a, b)| d | (a.to_bits() ^ b.to_bits())) == 0;
+        let fall = self.decay_db_s * dt.max(0.0);
+        if same {
+            for (db, &level) in self.db.iter_mut().zip(&self.level) {
+                *db = if level >= *db { level } else { (*db - fall).max(level) };
+            }
+            return;
+        }
+        self.last.clone_from(&self.re);
+        self.level.resize(self.db.len(), 0.0);
         fft(&mut self.re, &mut self.im);
         // Power per bin, scaled so a full-scale sine reads 0 dB (Hann has gain 0.5).
         let norm = 16.0 / (size as f32 * size as f32);
         let half = size / 2;
         let bin_hz = sample_rate / size as f32;
-        let fall = self.decay_db_s * dt.max(0.0);
-        for b in 0..self.db.len() {
-            let f = self.freq(b);
+        if self.bins.0 != sample_rate {
             let width = 2f32.powf(0.5 / self.smooth);
-            let (lo, hi) = (((f / width) / bin_hz).floor() as usize, ((f * width) / bin_hz).ceil() as usize);
-            let (lo, hi) = (lo.clamp(1, half - 1), hi.clamp(1, half - 1));
+            let bins = (0..self.db.len())
+                .map(|b| {
+                    let f = self.freq(b);
+                    let (lo, hi) = (((f / width) / bin_hz).floor() as usize, ((f * width) / bin_hz).ceil() as usize);
+                    let (lo, hi) = (lo.clamp(1, half - 1), hi.clamp(1, half - 1));
+                    (lo, hi.max(lo))
+                })
+                .collect();
+            self.bins = (sample_rate, bins);
+        }
+        for b in 0..self.db.len() {
+            let (lo, hi) = self.bins.1[b];
             let mut p = 0.0f32;
-            for k in lo..=hi.max(lo) {
+            for k in lo..=hi {
                 p = p.max(self.re[k] * self.re[k] + self.im[k] * self.im[k]);
             }
             let level = (10.0 * (p * norm).max(1e-14).log10()).max(SPECTRUM_FLOOR);
+            self.level[b] = level;
             let old = self.db[b];
             self.db[b] = if level >= old { level } else { (old - fall).max(level) };
         }
@@ -135,5 +200,154 @@ mod tests {
         assert!(peak > -2.0 && peak < 1.0, "peak {peak} dB");
         let far = s.db[s.db.len() - 5];
         assert!(far < -60.0, "far band {far}");
+    }
+
+    /// Reference implementation of the old FFT (before precomputed plan) for bit-identical comparison.
+    fn fft_old(re: &mut [f32], im: &mut [f32]) {
+        let n = re.len();
+        debug_assert!(n.is_power_of_two() && im.len() == n);
+        let mut j = 0;
+        for i in 1..n {
+            let mut bit = n >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j |= bit;
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        let mut len = 2;
+        while len <= n {
+            let step = -2.0 * PI / len as f32;
+            for k in 0..len / 2 {
+                let (s, c) = (step * k as f32).sin_cos();
+                for start in (0..n).step_by(len) {
+                    let (a, b) = (start + k, start + k + len / 2);
+                    let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
+            }
+            len <<= 1;
+        }
+    }
+
+    #[test]
+    fn fft_bit_identical_to_old() {
+        for size in [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192] {
+            // Deterministic pseudo-random input.
+            let mut re: Vec<f32> = (0..size).map(|i| (i as f32 * 0.12345).sin() * 0.5).collect();
+            let mut im: Vec<f32> = (0..size).map(|i| (i as f32 * 0.6789).cos() * 0.25).collect();
+            let mut re_old = re.clone();
+            let mut im_old = im.clone();
+            fft(&mut re, &mut im);
+            fft_old(&mut re_old, &mut im_old);
+            for i in 0..size {
+                assert_eq!(re[i].to_bits(), re_old[i].to_bits(), "re[{}] at size {}: new={:?} old={:?}", i, size, re[i], re_old[i]);
+                assert_eq!(im[i].to_bits(), im_old[i].to_bits(), "im[{}] at size {}: new={:?} old={:?}", i, size, im[i], im_old[i]);
+            }
+        }
+    }
+
+    /// The old Spectrum::update, before precomputed tables, kept to compare bits against.
+    struct Old {
+        lo: f32,
+        hi: f32,
+        db: Vec<f32>,
+        window: Vec<f32>,
+        re: Vec<f32>,
+        im: Vec<f32>,
+        smooth: f32,
+        decay_db_s: f32,
+    }
+
+    impl Old {
+        fn new(size: usize, bands: usize, lo: f32, hi: f32) -> Self {
+            let size = size.next_power_of_two();
+            let window = (0..size).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / size as f32).cos()).collect();
+            Self { lo, hi, db: vec![SPECTRUM_FLOOR; bands], window, re: vec![0.0; size], im: vec![0.0; size], smooth: 6.0, decay_db_s: 40.0 }
+        }
+
+        fn freq(&self, i: usize) -> f32 {
+            let n = self.db.len().max(2) - 1;
+            self.lo * (self.hi / self.lo).powf(i as f32 / n as f32)
+        }
+
+        fn update(&mut self, left: &[f32], right: Option<&[f32]>, sample_rate: f32, dt: f32) {
+            let size = self.re.len();
+            let take = left.len().min(size);
+            let off = left.len() - take;
+            for i in 0..size {
+                let s = if i < size - take {
+                    0.0
+                } else {
+                    let j = off + i - (size - take);
+                    match right {
+                        Some(r) => 0.5 * (left[j] + r.get(j).copied().unwrap_or(0.0)),
+                        None => left[j],
+                    }
+                };
+                self.re[i] = s * self.window[i];
+                self.im[i] = 0.0;
+            }
+            fft_old(&mut self.re, &mut self.im);
+            let norm = 16.0 / (size as f32 * size as f32);
+            let half = size / 2;
+            let bin_hz = sample_rate / size as f32;
+            let fall = self.decay_db_s * dt.max(0.0);
+            for b in 0..self.db.len() {
+                let f = self.freq(b);
+                let width = 2f32.powf(0.5 / self.smooth);
+                let (lo, hi) = (((f / width) / bin_hz).floor() as usize, ((f * width) / bin_hz).ceil() as usize);
+                let (lo, hi) = (lo.clamp(1, half - 1), hi.clamp(1, half - 1));
+                let mut p = 0.0f32;
+                for k in lo..=hi.max(lo) {
+                    p = p.max(self.re[k] * self.re[k] + self.im[k] * self.im[k]);
+                }
+                let level = (10.0 * (p * norm).max(1e-14).log10()).max(SPECTRUM_FLOOR);
+                let old = self.db[b];
+                self.db[b] = if level >= old { level } else { (old - fall).max(level) };
+            }
+        }
+    }
+
+    #[test]
+    fn spectrum_update_matches_old_by_bits() {
+        let sr = 48_000.0;
+        let size = 4096;
+        let bands = 96;
+        let tone = |hz: f32, phase: f32| -> Vec<f32> { (0..size).map(|i| (2.0 * PI * hz * i as f32 / sr + phase).sin()).collect() };
+        let a = [tone(440.0, 0.0), tone(440.0, 0.7)];
+        let b = [tone(5_000.0, 0.0), tone(120.0, 1.3)];
+        let steps: [&[Vec<f32>; 2]; 5] = [&a, &a, &b, &b, &a];
+        for dt in [1.0 / 60.0, 0.0] {
+            for stereo in [false, true] {
+                let mut s = Spectrum::new(size, bands, 20.0, 20_000.0);
+                let mut old = Old::new(size, bands, 20.0, 20_000.0);
+                for (step, x) in steps.iter().enumerate() {
+                    let left = x[0].as_slice();
+                    let right = stereo.then_some(x[1].as_slice());
+                    s.update(left, right, sr, dt);
+                    old.update(left, right, sr, dt);
+                    for b in 0..bands {
+                        assert_eq!(s.db[b].to_bits(), old.db[b].to_bits(), "dt {dt} stereo {stereo} step {step} band {b}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_rate_then_normal_rate() {
+        let x: Vec<f32> = (0..256).map(|i| (i as f32 * 0.1).sin()).collect();
+        let mut s = Spectrum::new(256, 32, 20.0, 20_000.0);
+        s.update(&x, None, 0.0, 1.0 / 60.0);
+        s.update(&x, None, 48_000.0, 1.0 / 60.0);
+        assert!(s.db.iter().all(|v| v.is_finite()));
     }
 }
