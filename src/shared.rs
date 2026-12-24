@@ -129,8 +129,16 @@ impl Shared {
         let head = self.taps.head.load(Relaxed);
         for (c, src) in [pre[0], pre[1], post[0], post[1]].into_iter().enumerate() {
             let base = c * TAP_LEN;
-            for (j, v) in src.iter().enumerate() {
-                self.taps.buf[base + ((head + j) & (TAP_LEN - 1))].store(v.to_bits(), Relaxed);
+            let mut at = head & (TAP_LEN - 1);
+            let ring = &self.taps.buf[base..base + TAP_LEN];
+            let mut rest = src;
+            while !rest.is_empty() {
+                let n = rest.len().min(TAP_LEN - at);
+                for (slot, v) in ring[at..at + n].iter().zip(rest) {
+                    slot.store(v.to_bits(), Relaxed);
+                }
+                rest = &rest[n..];
+                at = 0;
             }
         }
         self.taps.head.store(head.wrapping_add(pre[0].len()), Ordering::Release);
@@ -140,9 +148,14 @@ impl Shared {
         let head = self.taps.head.load(Ordering::Acquire);
         let n = out.len().min(TAP_LEN);
         let base = (channel % 4) * TAP_LEN;
-        for (j, o) in out[..n].iter_mut().enumerate() {
-            let i = head.wrapping_sub(n).wrapping_add(j) & (TAP_LEN - 1);
-            *o = f32::from_bits(self.taps.buf[base + i].load(Relaxed));
+        let start = head.wrapping_sub(n) & (TAP_LEN - 1);
+        let ring = &self.taps.buf[base..base + TAP_LEN];
+        let first = (TAP_LEN - start).min(n);
+        for (o, slot) in out[..first].iter_mut().zip(&ring[start..start + first]) {
+            *o = f32::from_bits(slot.load(Relaxed));
+        }
+        for (o, slot) in out[first..n].iter_mut().zip(&ring[..n - first]) {
+            *o = f32::from_bits(slot.load(Relaxed));
         }
     }
 
@@ -196,5 +209,75 @@ impl Shared {
     pub fn sample_rate(&self) -> f32 {
         let r = self.rate.get();
         if r.is_nan() { 48_000.0 } else { r }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn old_push_taps(s: &Shared, pre: [&[f32]; 2], post: [&[f32]; 2]) {
+        let head = s.taps.head.load(Relaxed);
+        for (c, src) in [pre[0], pre[1], post[0], post[1]].into_iter().enumerate() {
+            let base = c * TAP_LEN;
+            for (j, v) in src.iter().enumerate() {
+                s.taps.buf[base + ((head + j) & (TAP_LEN - 1))].store(v.to_bits(), Relaxed);
+            }
+        }
+        s.taps.head.store(head.wrapping_add(pre[0].len()), Ordering::Release);
+    }
+
+    fn old_read_tap(s: &Shared, channel: usize, out: &mut [f32]) {
+        let head = s.taps.head.load(Ordering::Acquire);
+        let n = out.len().min(TAP_LEN);
+        let base = (channel % 4) * TAP_LEN;
+        for (j, o) in out[..n].iter_mut().enumerate() {
+            let i = head.wrapping_sub(n).wrapping_add(j) & (TAP_LEN - 1);
+            *o = f32::from_bits(s.taps.buf[base + i].load(Relaxed));
+        }
+    }
+
+    fn sample(c: usize, i: usize, p: usize) -> f32 {
+        match i {
+            0 => f32::from_bits(0x7fc0_0000 | ((c as u32) << 8) | 1),
+            1 if c % 2 == 0 => -0.0,
+            1 => 0.0,
+            _ => (((i + p * 13) * 4 + c) as f32) * 0.125 - 2.0,
+        }
+    }
+
+    #[test]
+    fn taps_match_baseline() {
+        let new = Shared::default();
+        let old = Shared::default();
+        let lengths = [0usize, 1, 37, 512, 4096, 8192, 10000];
+        for p in 0..40 {
+            let len = lengths[p % lengths.len()];
+            let make = |c: usize| -> Vec<f32> { (0..len).map(|i| sample(c, i, p)).collect() };
+            let (a0, a1, b0, b1) = (make(0), make(1), make(2), make(3));
+            new.push_taps([&a0, &a1], [&b0, &b1]);
+            old_push_taps(&old, [&a0, &a1], [&b0, &b1]);
+            assert_eq!(
+                new.taps.head.load(Relaxed),
+                old.taps.head.load(Relaxed),
+                "head differs after push {p} (len {len})"
+            );
+            for &rlen in &[0usize, 1, 4096, 8192, 9000] {
+                for channel in 0..4 {
+                    let mut got = vec![123.456f32; rlen];
+                    let mut want = vec![123.456f32; rlen];
+                    new.read_tap(channel, &mut got);
+                    old_read_tap(&old, channel, &mut want);
+                    for (j, (g, w)) in got.iter().zip(&want).enumerate() {
+                        assert_eq!(
+                            g.to_bits(),
+                            w.to_bits(),
+                            "push {p} (len {len}) read {rlen} channel {channel} sample {j}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
