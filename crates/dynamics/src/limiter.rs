@@ -124,6 +124,7 @@ struct HoldMax {
     pre: f64,
     slow: bool,
     slow_max: SlideMax,
+    stagger: bool,
 }
 
 impl HoldMax {
@@ -172,7 +173,7 @@ impl HoldMax {
         if window != self.w {
             // The window only changes with the sample rate, which clears this first.
             self.w = window.min(self.b.len() - 2).max(1);
-            self.k = 0;
+            self.k = if self.stagger { self.w / 2 } else { 0 };
             self.pre = f64::NEG_INFINITY;
             self.b.fill(f64::NEG_INFINITY);
         }
@@ -257,7 +258,7 @@ impl Default for Limiter {
             lp: [0.0; 2],
             a_lp: 0.0,
             lo_max: HoldMax::default(),
-            pk_max: HoldMax::default(),
+            pk_max: HoldMax { stagger: true, ..HoldMax::default() },
             w_share: 1,
             share: 0.0,
             k_share: 1.0,
@@ -431,11 +432,7 @@ impl Module for Limiter {
                     // The deepest reduction of the hold window; at most the instant one.
                     target = -self.hold[c].push(-target, hold);
                 }
-                let g = if target.to_bits() == self.gain[c].g.to_bits() {
-                    self.gain[c].g
-                } else {
-                    self.gain[c].step(target, self.att, rel)
-                };
+                let g = self.gain[c].step(target, self.att, rel);
                 work = work.min(g);
                 y[c] = x[c] * self.exp_gain[c].get(g, db_to_lin);
                 out[c] = out[c].min(g);
@@ -476,28 +473,50 @@ mod tests {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 8) as f64 / (1u32 << 24) as f64 * 2.0 - 1.0
         };
-        for w in [2usize, 24, 49, 1440] {
-            let (mut h, mut s) = (HoldMax::default(), SlideMax::default());
-            h.alloc(w + 4);
-            s.alloc(w + 4);
-            for i in 0..5000 {
-                let v = match i % 97 {
-                    0 => 0.0,
-                    1 => -0.0,
-                    2 => f64::INFINITY,
-                    3 => f64::NEG_INFINITY,
-                    4 => f64::NAN,
-                    _ => rnd(),
-                };
-                assert_eq!(h.push(v, w).to_bits(), s.push(v, w).to_bits(), "w {w} i {i}");
-            }
-            h.clear();
-            s.clear();
-            for _ in 0..w + 5 {
-                let v = rnd();
-                assert_eq!(h.push(v, w).to_bits(), s.push(v, w).to_bits(), "after clear w {w}");
+        for stagger in [false, true] {
+            for w in [2usize, 24, 49, 1440] {
+                let (mut h, mut s) = (HoldMax { stagger, ..HoldMax::default() }, SlideMax::default());
+                h.alloc(w + 4);
+                s.alloc(w + 4);
+                for i in 0..5000 {
+                    let v = match i % 97 {
+                        0 => 0.0,
+                        1 => -0.0,
+                        2 => f64::INFINITY,
+                        3 => f64::NEG_INFINITY,
+                        4 => f64::NAN,
+                        _ => rnd(),
+                    };
+                    assert_eq!(h.push(v, w).to_bits(), s.push(v, w).to_bits(), "w {w} stagger {stagger} i {i}");
+                }
+                h.clear();
+                s.clear();
+                for i in 0..2 * w + 5 {
+                    let v = rnd();
+                    assert_eq!(h.push(v, w).to_bits(), s.push(v, w).to_bits(), "after clear w {w} stagger {stagger} i {i}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn infinite_sample_leaves_the_gain_nan_until_reset() {
+        let sr = 48_000.0;
+        let sine = |i: usize| (0.01 * (std::f64::consts::TAU * 1000.0 * i as f64 / sr).sin()) as f32;
+        let mut lim = Limiter::default();
+        lim.prepare(sr as f32, 48_000);
+        lim.reset();
+        let mut l: Vec<f32> = (0..48_000).map(|i| if i == 24_000 { f32::INFINITY } else { sine(i) }).collect();
+        let mut r = l.clone();
+        lim.process(&mut l, &mut r);
+        assert!(l[..24_000].iter().any(|&v| v != 0.0), "quiet sine was not passing");
+        assert!(lim.gain[0].g.is_nan(), "gain {} is not NaN", lim.gain[0].g);
+        assert!(l[24_032..].iter().chain(&r[24_032..]).all(|&v| v == 0.0), "output came back before reset");
+        lim.reset();
+        let mut l: Vec<f32> = (0..4800).map(sine).collect();
+        let mut r = l.clone();
+        lim.process(&mut l, &mut r);
+        assert!(l.iter().any(|&v| v != 0.0), "reset did not restore the gain");
     }
 
     #[test]
