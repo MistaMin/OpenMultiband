@@ -619,14 +619,14 @@ impl OpenMultiband {
         #[inline]
         fn peak(m: f32, x: &[f32]) -> f32 {
             let mut lanes = [m; 8];
-            let mut chunks = x.chunks_exact(8);
-            for c in &mut chunks {
+            let (chunks, rest) = x.as_chunks::<8>();
+            for c in chunks {
                 for (l, v) in lanes.iter_mut().zip(c) {
                     let v = v.abs();
                     *l = if v > *l { v } else { *l };
                 }
             }
-            let rest = chunks.remainder().iter().fold(m, |m, v| m.max(v.abs()));
+            let rest = rest.iter().fold(m, |m, v| m.max(v.abs()));
             lanes.iter().fold(rest, |m, v| m.max(*v))
         }
 
