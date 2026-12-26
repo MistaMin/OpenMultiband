@@ -489,7 +489,7 @@ pub struct MultibandEditor {
     damage: DamageTracker,
     tick_key: Option<(usize, u32)>,
     spec_fixed: bool,
-    key_drawn: std::cell::Cell<bool>,
+    key_on: bool,
     scale_changed: bool,
 }
 
@@ -537,7 +537,7 @@ impl MultibandEditor {
             damage: DamageTracker::new(),
             tick_key: None,
             spec_fixed: false,
-            key_drawn: std::cell::Cell::new(false),
+            key_on: false,
             scale_changed: false,
         };
         e.build();
@@ -1321,9 +1321,7 @@ impl MultibandEditor {
             kit::text_right(s, right, y, &ag, t.dim, 9.0);
             right -= goodlookindri_shell::text::width(&ag, 9.0) + 12.0;
         }
-        let key = self.shared.as_ref().is_some_and(|sh| sh.key_present());
-        self.key_drawn.set(key);
-        if key {
+        if self.key_on {
             kit::text_right(s, right, y, "KEY IN", t.ok, 9.0);
         }
 
@@ -1381,6 +1379,7 @@ impl Editor for MultibandEditor {
 
     fn bind(&mut self, state: Option<EditorState>) {
         self.shared = state.and_then(|s| s.downcast::<Shared>().ok());
+        self.key_on = self.shared.as_ref().is_some_and(|sh| sh.key_present());
         self.tick_key = None;
         self.damage.add_all();
     }
@@ -1478,7 +1477,8 @@ impl Editor for MultibandEditor {
         changed |= snap.3.iter().flatten().zip(self.meters.iter().flatten()).any(|(a, b)| a.to_bits() != b.to_bits());
         changed |= snap.4.to_bits() != self.auto_gain_db.to_bits();
         changed |= self.view3d && written_before != self.terrain.written;
-        changed |= key_now != self.key_drawn.get();
+        changed |= key_now != self.key_on;
+        self.key_on = key_now;
         if !changed {
             return;
         }
@@ -2381,6 +2381,38 @@ mod tests {
         for i in 0..MB_SPEC_BINS {
             assert_eq!(e.mb_spec[0].db[i].to_bits(), full[0].db[i].to_bits(), "bound L band {i}");
             assert_eq!(e.mb_spec[1].db[i].to_bits(), full[1].db[i].to_bits(), "bound R band {i}");
+        }
+    }
+
+    #[test]
+    fn key_light_damages_when_editor_state_changes() {
+        let shared = Arc::new(Shared::default());
+        let mut a = MultibandEditor::new(EditorHost::detached());
+        let mut b = MultibandEditor::new(EditorHost::detached());
+        a.bind(Some(shared.clone() as EditorState));
+        b.bind(Some(shared.clone() as EditorState));
+        let dt = 1.0 / 30.0;
+        for _ in 0..2 {
+            a.tick(dt);
+            b.tick(dt);
+        }
+        let _ = a.render(1.0);
+        let _ = b.render(1.0);
+        for key in [true, false] {
+            shared.set_key_present(key);
+            let _ = a.render(1.0); // system repaint before the next tick
+            a.tick(dt);
+            assert!(
+                a.damage().is_none_or(|d| !d.is_empty()),
+                "key {key} change after render reported no damage"
+            );
+            b.tick(dt);
+            let fa = a.render(1.0).pixels.to_vec();
+            let fb = b.render(1.0).pixels.to_vec();
+            assert!(
+                fa == fb,
+                "frame after key {key} change differs from editor with no extra render"
+            );
         }
     }
 }
