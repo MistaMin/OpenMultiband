@@ -10,9 +10,9 @@ use olm_api::{Kind, Meters, Module, ParamDesc};
 
 use crate::curve;
 use crate::keyboost;
-use crate::detector::{Detector, GainFollower, DETECTORS, KEY_HP_OFF_HZ, KEY_LP_OFF_HZ, KEY_SOURCES};
+use crate::detector::{BlockMax, Detector, GainFollower, DETECTORS, KEY_HP_OFF_HZ, KEY_LP_OFF_HZ, KEY_SOURCES};
 use crate::auto::AutoTime;
-use crate::parts::{one_pole, BoxAvg, Delay, SlideMax};
+use crate::parts::{one_pole, BoxAvg, Delay};
 use crate::{clean, db_to_lin, view, FLOOR_DB};
 
 pub mod index {
@@ -41,6 +41,8 @@ use index as ix;
 
 pub const MAX_LOOKAHEAD_MS: f32 = 10.0;
 const SMOOTH_MS: f64 = 5.0;
+/// Frames per chunk. Each chunk runs in two passes: the detector side first, then the gain and output side.
+const CHUNK: usize = 64;
 
 pub static PARAMS: [ParamDesc; ix::COUNT] = [
     ParamDesc::new("threshold", "Threshold", -60.0, 0.0, -18.0, Kind::Db),
@@ -71,7 +73,7 @@ pub struct Compressor {
     det: Detector,
     gain: [GainFollower; 2],
     auto: AutoTime,
-    hold: [SlideMax; 2],
+    hold: [BlockMax; 2],
     ramp: [BoxAvg; 2],
     delay: [Delay; 2],
     look: usize,
@@ -134,44 +136,62 @@ impl Compressor {
         let thr = self.v[ix::THRESHOLD] as f64;
         let ratio = self.v[ix::RATIO] as f64;
         let knee = self.v[ix::KNEE] as f64;
+        // The slope of curve::compressor, (1/ratio - 1), is the same for the whole block.
+        let slope = 1.0 / ratio.max(1.0) - 1.0;
         let mix = self.v[ix::MIX] as f64 / 100.0;
         let wet_t = mix * db_to_lin(self.v[ix::MAKEUP] as f64);
         let dry_t = 1.0 - mix;
         let mut out = [0.0f64; 2];
         let mut lvl = [FLOOR_DB; 2];
         let auto = self.v[ix::AUTO_ATTACK] >= 0.5 || self.v[ix::AUTO_RELEASE] >= 0.5;
+        let w = self.look + 1;
         let n = left.len().min(right.len());
-        for i in 0..n {
-            let mut work = 0.0f64;
-            let (xl, xr) = (left[i] as f64, right[i] as f64);
-            let (kl, kr) = match key {
-                Some((a, b)) => (a.get(i).copied().unwrap_or(0.0) as f64, b.get(i).copied().unwrap_or(0.0) as f64),
-                None => (xl, xr),
-            };
-            let levels = self.det.levels(kl, kr);
-            self.wet += (wet_t - self.wet) * self.smooth;
-            self.dry += (dry_t - self.dry) * self.smooth;
-            let x = [xl, xr];
-            let mut y = [0.0; 2];
-            for c in 0..2 {
-                let target = curve::compressor(levels[c], thr, ratio, knee);
-                // Look-ahead: hold the deepest target over the window, then ramp to it in a
-                // straight line that lands on the onset sample. The gain is already there when
-                // the transient arrives, without having to jump.
-                let w = self.look + 1;
-                let target = self.ramp[c].push(-self.hold[c].push(-target, w), w);
-                let g = self.gain[c].step(target, self.att, self.rel);
-                work = work.min(g);
-                let d = self.delay[c].push(x[c] as f32, self.look) as f64;
-                y[c] = d * (self.dry + self.wet * db_to_lin(g));
-                out[c] = out[c].min(g);
-                lvl[c] = lvl[c].max(levels[c]);
+        let mut tg = [[0.0f64; 2]; CHUNK];
+        let mut start = 0;
+        while start < n {
+            let m = (n - start).min(CHUNK);
+            {
+                // The key source is picked once per block: the external key, or the audio itself.
+                let (ka, kb) = match key {
+                    Some(k) => k,
+                    None => (&left[..], &right[..]),
+                };
+                // Pass 1: detector, static curve, look-ahead hold and ramp. Nothing here reads the gain.
+                for i in 0..m {
+                    let f = start + i;
+                    let kl = ka.get(f).copied().unwrap_or(0.0) as f64;
+                    let kr = kb.get(f).copied().unwrap_or(0.0) as f64;
+                    let levels = self.det.levels(kl, kr);
+                    for c in 0..2 {
+                        let target = slope * curve::knee(levels[c] - thr, knee);
+                        // Look-ahead: hold the deepest target over the window, then ramp to it in a
+                        // straight line that lands on the onset sample. The gain is already there when
+                        // the transient arrives, without having to jump.
+                        tg[i][c] = self.ramp[c].push(-self.hold[c].push(-target, w), w);
+                        lvl[c] = lvl[c].max(levels[c]);
+                    }
+                }
             }
-            left[i] = clean(y[0]);
-            right[i] = clean(y[1]);
-            if auto && self.auto.push(work) {
-                self.timing();
+            // Pass 2: gain follower, delay, gain and mix, written over the block. The gain feeds
+            // nothing back into pass 1, and the exp and delay of a frame overlap the gain recursion.
+            for (i, t) in tg[..m].iter().enumerate() {
+                let f = start + i;
+                let g0 = self.gain[0].step(t[0], self.att, self.rel);
+                let g1 = self.gain[1].step(t[1], self.att, self.rel);
+                let work = 0.0f64.min(g0).min(g1);
+                out[0] = out[0].min(g0);
+                out[1] = out[1].min(g1);
+                self.wet += (wet_t - self.wet) * self.smooth;
+                self.dry += (dry_t - self.dry) * self.smooth;
+                let d0 = self.delay[0].push(left[f], self.look) as f64;
+                let d1 = self.delay[1].push(right[f], self.look) as f64;
+                left[f] = clean(d0 * (self.dry + self.wet * db_to_lin(g0)));
+                right[f] = clean(d1 * (self.dry + self.wet * db_to_lin(g1)));
+                if auto && self.auto.push(work) {
+                    self.timing();
+                }
             }
+            start += m;
         }
         self.view[view::GAIN] = out[0] as f32;
         self.view[view::GAIN + 1] = out[1] as f32;
