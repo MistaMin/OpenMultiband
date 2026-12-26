@@ -52,48 +52,59 @@ impl Delay {
 
 // ---------------------------------------------------------------------------------------------
 
-/// Maximum over the last `window` values: van Herk block maxima while the window holds no
-/// NaN; otherwise an exact scan of the window.
+/// Maximum over the last `window` values: block suffix maxima with a running maximum, and
+/// the baseline queue only while a NaN is in the window.
 #[derive(Default)]
 pub struct SlideMax {
-    b: Vec<f64>,
     raw: Vec<f64>,
+    suf: Vec<f64>,
+    qval: Vec<f64>,
+    qidx: Vec<u64>,
     mask: usize,
     n: u64,
-    lo: u64,
-    w: usize,
-    k: usize,
-    pre: f64,
+    first: u64,
+    split: u64,
+    run: f64,
+    qhead: usize,
+    qtail: usize,
+    qnan: u32,
     slow: bool,
 }
 
 impl SlideMax {
     pub fn alloc(&mut self, len: usize) {
         let len = len.max(4).next_power_of_two();
-        self.b = vec![f64::NEG_INFINITY; len];
         self.raw = vec![0.0; len];
+        self.suf = vec![0.0; len];
+        self.qval = vec![0.0; len];
+        self.qidx = vec![0; len];
         self.mask = len - 1;
         self.clear();
     }
 
     pub fn clear(&mut self) {
         self.n = 0;
-        self.lo = 0;
-        self.w = 0;
-        self.k = 0;
-        self.pre = f64::NEG_INFINITY;
+        self.first = 0;
+        self.split = 0;
+        self.run = f64::NEG_INFINITY;
+        self.qhead = 0;
+        self.qtail = 0;
+        self.qnan = 0;
         self.slow = false;
     }
 
     #[inline(always)]
     pub fn push(&mut self, v: f64, window: usize) -> f64 {
-        if self.b.is_empty() || window <= 1 {
+        if self.raw.is_empty() || window <= 1 {
             return v;
         }
         let m = self.mask;
         let w = window.min(m - 1);
-        if self.slow || w != self.w || v != v {
-            return self.push_slow(v, w);
+        if self.slow {
+            return self.push_queued(v, w);
+        }
+        if v != v {
+            return self.enter_slow(v, w);
         }
         self.push_fast(v, w)
     }
@@ -102,89 +113,156 @@ impl SlideMax {
     fn push_fast(&mut self, v: f64, w: usize) -> f64 {
         let m = self.mask;
         let n = self.n;
-        self.lo = (n + 1).saturating_sub(w as u64).max(self.lo);
-        let k = self.k;
-        let b = &mut self.b[..=m];
+        let n1 = n + 1;
+        let first = n1.saturating_sub(w as u64).max(self.first);
+        self.first = first;
         self.raw[(n as usize) & m] = v;
-        let pre = if v >= self.pre { v } else { self.pre };
-        let old = b[k + 1];
-        b[k] = v;
-        self.n = n + 1;
-        if k + 1 == w {
-            let mut mx = f64::NEG_INFINITY;
-            for x in b[..w].iter_mut().rev() {
-                if *x > mx {
-                    mx = *x;
-                }
-                *x = mx;
-            }
-            self.k = 0;
-            self.pre = f64::NEG_INFINITY;
-        } else {
-            self.k = k + 1;
-            self.pre = pre;
+        self.n = n1;
+        if first > self.split {
+            self.scan(first, n1);
+            return self.suf[(first as usize) & m];
         }
-        if old > pre { old } else { pre }
+        let run = if v >= self.run { v } else { self.run };
+        self.run = run;
+        if first < self.split {
+            let s = self.suf[(first as usize) & m];
+            if s > run { s } else { run }
+        } else {
+            run
+        }
+    }
+
+    #[inline(never)]
+    fn scan(&mut self, first: u64, n1: u64) {
+        let m = self.mask;
+        let mut mx = f64::NEG_INFINITY;
+        let mut j = n1;
+        while j > first {
+            j -= 1;
+            let x = self.raw[(j as usize) & m];
+            if x > mx {
+                mx = x;
+            }
+            self.suf[(j as usize) & m] = mx;
+        }
+        self.split = n1;
+        self.run = f64::NEG_INFINITY;
+    }
+
+    #[inline(always)]
+    fn push_queued(&mut self, v: f64, w: usize) -> f64 {
+        if v != v {
+            let m = self.mask;
+            let n = self.n;
+            let mut tail = self.qtail;
+            self.qval[tail] = v;
+            self.qidx[tail] = n;
+            tail = (tail + 1) & m;
+            self.qtail = tail;
+            let w = w as u64;
+            let mut head = self.qhead;
+            let mut qnan = self.qnan;
+            while head != tail && self.qidx[head] + w <= n {
+                if self.qval[head].is_nan() {
+                    qnan -= 1;
+                }
+                head = (head + 1) & m;
+            }
+            self.qhead = head;
+            self.n = n + 1;
+            self.qnan = qnan + 1;
+            return self.qval[head];
+        }
+        let out = self.queue_push(v, w);
+        if self.qnan == 0 {
+            self.leave_slow();
+        }
+        out
     }
 
     #[cold]
     #[inline(never)]
-    fn push_slow(&mut self, v: f64, w: usize) -> f64 {
+    fn enter_slow(&mut self, v: f64, w: usize) -> f64 {
         let m = self.mask;
         let n = self.n;
-        let lo = (n + 1).saturating_sub(w as u64).max(self.lo);
-        self.w = w;
-        self.lo = lo;
-        self.raw[(n as usize) & m] = v;
         let n1 = n + 1;
-        self.n = n1;
-        let (out, any_nan) = self.scan_output(lo, n1);
-        if any_nan {
-            self.slow = true;
-            return out;
+        let first = n1.saturating_sub(w as u64).max(self.first);
+        self.first = first;
+        self.qhead = 0;
+        self.qtail = 0;
+        self.qnan = 0;
+        self.n = first;
+        let mut j = first;
+        while j < n {
+            let x = self.raw[(j as usize) & m];
+            self.queue_push(x, w);
+            j += 1;
         }
-        self.slow = false;
-        let lo_next = (n1 + 1).saturating_sub(w as u64).max(lo);
-        self.rebuild(w, lo_next, n1);
+        let out = self.queue_push(v, w);
+        self.slow = true;
         out
     }
 
-    fn scan_output(&self, lo: u64, n1: u64) -> (f64, bool) {
+    #[cold]
+    #[inline(never)]
+    fn leave_slow(&mut self) {
+        self.slow = false;
         let m = self.mask;
-        let mut mx = 0.0;
-        let mut has = false;
-        let mut i = lo;
-        while i < n1 {
-            let x = self.raw[(i as usize) & m];
-            if x.is_nan() {
-                return if has { (mx, true) } else { (x, true) };
+        let n1 = self.n;
+        let mut mx = f64::NEG_INFINITY;
+        let mut j = n1;
+        let mut k = self.qtail;
+        while k != self.qhead {
+            k = (k + m) & m;
+            let idx = self.qidx[k];
+            let val = self.qval[k];
+            while j > idx + 1 {
+                j -= 1;
+                let p = (j as usize) & m;
+                self.suf[p] = mx;
+                self.raw[p] = f64::NEG_INFINITY;
             }
-            if !has || x >= mx {
-                mx = x;
-                has = true;
+            j = idx;
+            if val > mx {
+                mx = val;
             }
-            i += 1;
+            let p = (j as usize) & m;
+            self.suf[p] = mx;
+            self.raw[p] = val;
         }
-        (mx, false)
+        self.first = j;
+        self.split = n1;
+        self.run = f64::NEG_INFINITY;
     }
 
-    fn rebuild(&mut self, w: usize, lo: u64, n: u64) {
+    #[inline(always)]
+    fn queue_push(&mut self, v: f64, w: usize) -> f64 {
         let m = self.mask;
-        let past = n.saturating_sub(lo) as usize;
-        let mut mx = f64::NEG_INFINITY;
-        for t in 0..past {
-            let x = self.raw[((n - 1 - t as u64) as usize) & m];
-            if x > mx {
-                mx = x;
+        while self.qtail != self.qhead {
+            let b = (self.qtail + m) & m;
+            if self.qval[b] <= v {
+                self.qtail = b;
+            } else {
+                break;
             }
-            self.b[w - 1 - t] = mx;
         }
-        for j in 1..(w - past) {
-            self.b[j] = mx;
+        self.qval[self.qtail] = v;
+        self.qidx[self.qtail] = self.n;
+        self.qtail = (self.qtail + 1) & m;
+        let w = w as u64;
+        let mut qnan = self.qnan;
+        while self.qhead != self.qtail && self.qidx[self.qhead] + w <= self.n {
+            if self.qval[self.qhead].is_nan() {
+                qnan -= 1;
+            }
+            self.qhead = (self.qhead + 1) & m;
         }
-        self.b[w] = f64::NEG_INFINITY;
-        self.k = 0;
-        self.pre = f64::NEG_INFINITY;
+        self.n += 1;
+        if v != v {
+            qnan += 1;
+        }
+        self.qnan = qnan;
+        self.qval[self.qhead]
     }
 }
 
