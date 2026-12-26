@@ -86,6 +86,9 @@ pub struct Theme {
     pub over: C,
     /// Band colours, cycled for more than eight bands.
     pub bands: [C; 8],
+    /// Colours of the B1..B8 tags drawn on the spectrum. Equal to `bands` except where a band colour
+    /// is too faint on the plot (Light B2), so only the tag changes and the tabs and traces keep the band colour.
+    pub band_tags: [C; 8],
 }
 
 /// White with red.
@@ -118,6 +121,7 @@ const LIGHT: Theme = Theme {
     shadow: C(0x38000000),
     over: C(0xffe3262d),
     bands: [C(0xffd9480f), C(0xffb88a00), C(0xff4f9d1e), C(0xff0f9d8a), C(0xff1c7ed6), C(0xff6741d9), C(0xffc2255c), C(0xff5c6470)],
+    band_tags: [C(0xfff48559), C(0xffca9700), C(0xff4f9d1e), C(0xff0f9d8a), C(0xff1c7ed6), C(0xff6741d9), C(0xffc2255c), C(0xff5c6470)],
 };
 
 /// Black with blue.
@@ -150,6 +154,7 @@ const DARK: Theme = Theme {
     shadow: C(0x90000000),
     over: C(0xffff4d4d),
     bands: [C(0xffff8a4c), C(0xfff2c94c), C(0xff8ed05a), C(0xff3fd0bd), C(0xff5ab0ff), C(0xff9d86ff), C(0xffff6fa3), C(0xff9aa4b2)],
+    band_tags: [C(0xffff8a4c), C(0xfff2c94c), C(0xff8ed05a), C(0xff3fd0bd), C(0xff5ab0ff), C(0xff9d86ff), C(0xffff6fa3), C(0xff9aa4b2)],
 };
 
 /// Charcoal with teal: a softer dark for long sessions.
@@ -182,6 +187,7 @@ const GRAPHITE: Theme = Theme {
     shadow: C(0x80000000),
     over: C(0xffff5c57),
     bands: [C(0xffff8f5a), C(0xffe9c46a), C(0xff94d26b), C(0xff4fd1c5), C(0xff6aaeff), C(0xffa48bff), C(0xffff7aa8), C(0xffa1a9b4)],
+    band_tags: [C(0xffff8f5a), C(0xffe9c46a), C(0xff94d26b), C(0xff4fd1c5), C(0xff6aaeff), C(0xffa48bff), C(0xffff7aa8), C(0xffa1a9b4)],
 };
 
 /// Warm paper with indigo: a soft light theme.
@@ -214,6 +220,7 @@ const PAPER: Theme = Theme {
     shadow: C(0x33000000),
     over: C(0xffcf3a30),
     bands: [C(0xffc8501c), C(0xffa07c00), C(0xff4a8f22), C(0xff13897c), C(0xff2f6fc0), C(0xff6a4bd0), C(0xffb52a62), C(0xff5f6670)],
+    band_tags: [C(0xffefa889), C(0xffdcaa00), C(0xff4a8f22), C(0xff13897c), C(0xff2f6fc0), C(0xff6a4bd0), C(0xffb52a62), C(0xff5f6670)],
 };
 
 /// Mid grey with sky blue: a dark theme that is not black.
@@ -246,6 +253,7 @@ const SLATE: Theme = Theme {
     shadow: C(0x70000000),
     over: C(0xffff6461),
     bands: [C(0xffff9560), C(0xffeec870), C(0xff9ad673), C(0xff56d4c8), C(0xff70b4ff), C(0xffaa92ff), C(0xffff80ad), C(0xffaab2bd)],
+    band_tags: [C(0xffff9560), C(0xffeec870), C(0xff9ad673), C(0xff56d4c8), C(0xff70b4ff), C(0xffaa92ff), C(0xffff80ad), C(0xffaab2bd)],
 };
 
 /// Midnight blue with neon pink, cyan and violet.
@@ -278,6 +286,7 @@ const NEON: Theme = Theme {
     shadow: C(0x90000000),
     over: C(0xffff3b4e),
     bands: [C(0xffff6b9e), C(0xffffc23d), C(0xff3dffb0), C(0xff6ff3ff), C(0xff5c8bff), C(0xff8a6bff), C(0xffff3ec8), C(0xffb0b6dc)],
+    band_tags: [C(0xffff6b9e), C(0xffffc23d), C(0xff3dffb0), C(0xff6ff3ff), C(0xff5c8bff), C(0xff8a6bff), C(0xffff3ec8), C(0xffb0b6dc)],
 };
 
 /// White with rose red, deep teal and lavender.
@@ -310,6 +319,7 @@ const ROSE: Theme = Theme {
     shadow: C(0x30000000),
     over: C(0xffc7303a),
     bands: [C(0xffd0603a), C(0xffb08a1a), C(0xff4f9a52), C(0xff2f8f8a), C(0xff4f7fc8), C(0xff8a6fc8), C(0xffcf4f66), C(0xff6f6a78)],
+    band_tags: [C(0xffb24d2a), C(0xff7d6212), C(0xff4f9a52), C(0xff2f8f8a), C(0xff4f7fc8), C(0xff8a6fc8), C(0xffcf4f66), C(0xff6f6a78)],
 };
 
 pub fn theme(id: ThemeId) -> &'static Theme {
@@ -390,6 +400,11 @@ impl Theme {
     /// The colour of band `n` (from 0), cycling through eight.
     pub fn band(&self, n: usize) -> C {
         self.bands[n % 8]
+    }
+
+    /// The colour of the spectrum tag for band `n` (from 0), cycling through eight.
+    pub fn band_tag(&self, n: usize) -> C {
+        self.band_tags[n % 8]
     }
 
     /// Text that reads on a solid `fill` (a badge, a lamp): near-black on a light fill,
