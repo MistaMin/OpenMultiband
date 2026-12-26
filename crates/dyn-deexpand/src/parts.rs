@@ -35,73 +35,156 @@ impl Delay {
     }
 
     /// Stores `x` and returns the sample from `d` samples ago (`d = 0` returns `x`).
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, x: f32, d: usize) -> f32 {
         if self.buf.is_empty() {
             return x;
         }
         let m = self.mask;
-        self.buf[self.pos & m] = x;
-        let r = self.buf[(self.pos + m + 1 - (d & m)) & m];
-        self.pos = (self.pos + 1) & m;
+        let pos = self.pos & m;
+        let buf = &mut self.buf[..=m];
+        buf[pos] = x;
+        let r = buf[(pos + m + 1 - (d & m)) & m];
+        self.pos = (pos + 1) & m;
         r
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 
-/// Maximum over the last `window` values (monotonic queue in a ring).
+/// Maximum over the last `window` values: van Herk block maxima while the window holds no
+/// NaN; otherwise an exact scan of the window.
 #[derive(Default)]
 pub struct SlideMax {
-    val: Vec<f64>,
-    idx: Vec<u64>,
+    b: Vec<f64>,
+    raw: Vec<f64>,
     mask: usize,
-    head: usize,
-    tail: usize,
     n: u64,
+    lo: u64,
+    w: usize,
+    k: usize,
+    pre: f64,
+    slow: bool,
 }
 
 impl SlideMax {
     pub fn alloc(&mut self, len: usize) {
         let len = len.max(4).next_power_of_two();
-        self.val = vec![0.0; len];
-        self.idx = vec![0; len];
+        self.b = vec![f64::NEG_INFINITY; len];
+        self.raw = vec![0.0; len];
         self.mask = len - 1;
         self.clear();
     }
 
     pub fn clear(&mut self) {
-        self.head = 0;
-        self.tail = 0;
         self.n = 0;
+        self.lo = 0;
+        self.w = 0;
+        self.k = 0;
+        self.pre = f64::NEG_INFINITY;
+        self.slow = false;
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, v: f64, window: usize) -> f64 {
-        if self.val.is_empty() || window <= 1 {
+        if self.b.is_empty() || window <= 1 {
             return v;
         }
         let m = self.mask;
-        let window = window.clamp(1, m.saturating_sub(1).max(1)) as u64;
-        while self.tail != self.head {
-            let b = (self.tail + m) & m;
-            if self.val[b] <= v {
-                self.tail = b;
-            } else {
-                break;
+        let w = window.min(m - 1);
+        if self.slow || w != self.w || v != v {
+            return self.push_slow(v, w);
+        }
+        self.push_fast(v, w)
+    }
+
+    #[inline(always)]
+    fn push_fast(&mut self, v: f64, w: usize) -> f64 {
+        let m = self.mask;
+        let n = self.n;
+        self.lo = (n + 1).saturating_sub(w as u64).max(self.lo);
+        let k = self.k;
+        let b = &mut self.b[..=m];
+        self.raw[(n as usize) & m] = v;
+        let pre = if v >= self.pre { v } else { self.pre };
+        let old = b[k + 1];
+        b[k] = v;
+        self.n = n + 1;
+        if k + 1 == w {
+            let mut mx = f64::NEG_INFINITY;
+            for x in b[..w].iter_mut().rev() {
+                if *x > mx {
+                    mx = *x;
+                }
+                *x = mx;
             }
+            self.k = 0;
+            self.pre = f64::NEG_INFINITY;
+        } else {
+            self.k = k + 1;
+            self.pre = pre;
         }
-        self.val[self.tail] = v;
-        self.idx[self.tail] = self.n;
-        self.tail = (self.tail + 1) & m;
-        while self.head != self.tail && self.idx[self.head] + window <= self.n {
-            self.head = (self.head + 1) & m;
+        if old > pre { old } else { pre }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, v: f64, w: usize) -> f64 {
+        let m = self.mask;
+        let n = self.n;
+        let lo = (n + 1).saturating_sub(w as u64).max(self.lo);
+        self.w = w;
+        self.lo = lo;
+        self.raw[(n as usize) & m] = v;
+        let n1 = n + 1;
+        self.n = n1;
+        let (out, any_nan) = self.scan_output(lo, n1);
+        if any_nan {
+            self.slow = true;
+            return out;
         }
-        self.n += 1;
-        if self.head == self.tail {
-            self.head = (self.tail + m) & m;
+        self.slow = false;
+        let lo_next = (n1 + 1).saturating_sub(w as u64).max(lo);
+        self.rebuild(w, lo_next, n1);
+        out
+    }
+
+    fn scan_output(&self, lo: u64, n1: u64) -> (f64, bool) {
+        let m = self.mask;
+        let mut mx = 0.0;
+        let mut has = false;
+        let mut i = lo;
+        while i < n1 {
+            let x = self.raw[(i as usize) & m];
+            if x.is_nan() {
+                return if has { (mx, true) } else { (x, true) };
+            }
+            if !has || x >= mx {
+                mx = x;
+                has = true;
+            }
+            i += 1;
         }
-        self.val[self.head]
+        (mx, false)
+    }
+
+    fn rebuild(&mut self, w: usize, lo: u64, n: u64) {
+        let m = self.mask;
+        let past = n.saturating_sub(lo) as usize;
+        let mut mx = f64::NEG_INFINITY;
+        for t in 0..past {
+            let x = self.raw[((n - 1 - t as u64) as usize) & m];
+            if x > mx {
+                mx = x;
+            }
+            self.b[w - 1 - t] = mx;
+        }
+        for j in 1..(w - past) {
+            self.b[j] = mx;
+        }
+        self.b[w] = f64::NEG_INFINITY;
+        self.k = 0;
+        self.pre = f64::NEG_INFINITY;
     }
 }
 
@@ -223,29 +306,106 @@ impl BoxAvg {
         self.turn = 0;
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, v: f64, len: usize) -> f64 {
-        if self.buf.is_empty() || len <= 1 {
-            if !self.buf.is_empty() {
-                self.buf[self.pos] = v;
-                self.pos = (self.pos + 1) & self.mask;
-                self.len = 0;
-            }
+        if self.buf.is_empty() {
             return v;
         }
         let m = self.mask;
+        let pos = self.pos & m;
+        let buf = &mut self.buf[..=m];
+        if len <= 1 {
+            buf[pos] = v;
+            self.pos = (pos + 1) & m;
+            self.len = 0;
+            return v;
+        }
         let len = len.min(m);
-        self.buf[self.pos] = v;
-        self.turn += 1;
-        if len != self.len || self.turn > m {
+        buf[pos] = v;
+        let turn = self.turn + 1;
+        let sum = if len != self.len || turn > m {
             self.len = len;
             self.turn = 0;
-            self.sum = (0..len).map(|k| self.buf[(self.pos + m + 1 - k) & m]).sum();
+            let mut s = -0.0; // f64::sum's identity, so all -0.0 keeps its sign
+            for k in 0..len {
+                s += buf[(pos + m + 1 - k) & m];
+            }
+            s
         } else {
-            self.sum += v - self.buf[(self.pos + m + 1 - len) & m];
-        }
-        self.pos = (self.pos + 1) & m;
-        self.sum / len as f64
+            self.turn = turn;
+            self.sum + (v - buf[(pos + m + 1 - len) & m])
+        };
+        self.sum = sum;
+        self.pos = (pos + 1) & m;
+        sum / len as f64
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::SlideMax;
+    use std::collections::VecDeque;
+
+    /// The baseline monotonic queue, as the reference for the block-max implementation.
+    #[test]
+    fn slide_max_matches_queue() {
+        let mut m = SlideMax::default();
+        m.alloc(64);
+        let mut q: VecDeque<(f64, u64)> = VecDeque::new();
+        let mut n = 0u64;
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for i in 0..20000 {
+            if i % 3000 == 0 {
+                m.clear();
+                q.clear();
+                n = 0;
+            }
+            let win = match next() % 8 {
+                0 => 0,
+                1 => 1,
+                2 => 2 + (next() % 90) as usize,
+                _ => 40,
+            };
+            let v = match next() % 16 {
+                0 => f64::NAN,
+                1 => 0.0,
+                2 => -0.0,
+                3 => f64::INFINITY,
+                4 => f64::NEG_INFINITY,
+                _ => ((next() % 1000) as f64) / 13.0 - 20.0,
+            };
+            let got = m.push(v, win);
+            if win <= 1 {
+                assert_eq!(got.to_bits(), v.to_bits(), "op {i}");
+                continue;
+            }
+            let w = win.min(62) as u64;
+            loop {
+                match q.back() {
+                    Some(&(x, _)) if x <= v => {
+                        q.pop_back();
+                    }
+                    _ => break,
+                }
+            }
+            q.push_back((v, n));
+            loop {
+                match q.front() {
+                    Some(&(_, j)) if j + w <= n => {
+                        q.pop_front();
+                    }
+                    _ => break,
+                }
+            }
+            n += 1;
+            assert_eq!(got.to_bits(), q.front().unwrap().0.to_bits(), "op {i}");
+        }
+    }
+}
