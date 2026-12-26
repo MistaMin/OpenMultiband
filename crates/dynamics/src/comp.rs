@@ -157,7 +157,7 @@ impl Compressor {
                     None => (&left[..], &right[..]),
                 };
                 // Pass 1: detector, static curve, look-ahead hold and ramp. Nothing here reads the gain.
-                for i in 0..m {
+                for (i, t) in tg[..m].iter_mut().enumerate() {
                     let f = start + i;
                     let kl = ka.get(f).copied().unwrap_or(0.0) as f64;
                     let kr = kb.get(f).copied().unwrap_or(0.0) as f64;
@@ -167,7 +167,7 @@ impl Compressor {
                         // Look-ahead: hold the deepest target over the window, then ramp to it in a
                         // straight line that lands on the onset sample. The gain is already there when
                         // the transient arrives, without having to jump.
-                        tg[i][c] = self.ramp[c].push(-self.hold[c].push(-target, w), w);
+                        t[c] = self.ramp[c].push(-self.hold[c].push(-target, w), w);
                         lvl[c] = lvl[c].max(levels[c]);
                     }
                 }
