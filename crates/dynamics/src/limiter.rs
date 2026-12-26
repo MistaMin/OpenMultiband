@@ -80,6 +80,129 @@ pub static PARAMS: [ParamDesc; ix::COUNT] = [
     ParamDesc::toggle("autoRelease", "Auto Release", false),
 ];
 
+/// The last result of a pure f64 function: equal input bits give equal output bits.
+#[derive(Clone, Copy)]
+struct Memo {
+    bits: u64,
+    out: f64,
+}
+
+impl Memo {
+    const fn new(bits: u64, out: f64) -> Self {
+        Self { bits, out }
+    }
+    /// `db_to_lin(+0.0) == 1.0`.
+    const fn exp() -> Self {
+        Self::new(0, 1.0)
+    }
+    /// `lin_to_db(+0.0) == FLOOR_DB`.
+    const fn lin() -> Self {
+        Self::new(0, FLOOR_DB)
+    }
+    #[inline(always)]
+    fn get(&mut self, x: f64, f: impl Fn(f64) -> f64) -> f64 {
+        let b = x.to_bits();
+        if b != self.bits {
+            self.bits = b;
+            self.out = f(x);
+        }
+        self.out
+    }
+}
+
+/// Maximum of the last `window` values (van Herk), for the fixed windows here. Ties go to the
+/// newest value, as `SlideMax` does, so `-0.0` and `0.0` keep their bits. A NaN would break
+/// the order; after one, the same `SlideMax` runs on the raw history so the bits match.
+#[derive(Default)]
+struct HoldMax {
+    b: Vec<f64>,
+    ring: Vec<f64>,
+    pos: usize,
+    n: u64,
+    w: usize,
+    k: usize,
+    pre: f64,
+    slow: bool,
+    slow_max: SlideMax,
+    stagger: bool,
+}
+
+impl HoldMax {
+    fn alloc(&mut self, len: usize) {
+        let cap = len.max(4).next_power_of_two();
+        self.b = vec![f64::NEG_INFINITY; cap + 1];
+        self.ring = vec![0.0; cap];
+        self.slow_max.alloc(len);
+        self.clear();
+    }
+
+    fn clear(&mut self) {
+        self.b.fill(f64::NEG_INFINITY);
+        self.pos = 0;
+        self.n = 0;
+        self.w = 0;
+        self.k = 0;
+        self.pre = f64::NEG_INFINITY;
+        self.slow = false;
+        self.slow_max.clear();
+    }
+
+    #[inline(always)]
+    fn push(&mut self, v: f64, window: usize) -> f64 {
+        if self.b.is_empty() || window <= 1 {
+            return v;
+        }
+        if self.slow {
+            return self.slow_max.push(v, window);
+        }
+        let mask = self.ring.len() - 1;
+        self.ring[self.pos & mask] = v;
+        self.pos = (self.pos + 1) & mask;
+        self.n += 1;
+        if v.is_nan() {
+            self.slow = true;
+            let m = self.n.min(self.w.max(window) as u64) as usize;
+            self.slow_max.clear();
+            let mut last = 0.0;
+            for j in 0..m {
+                let idx = (self.pos + mask + 1 - m + j) & mask;
+                last = self.slow_max.push(self.ring[idx], window);
+            }
+            return last;
+        }
+        if window != self.w {
+            // The window only changes with the sample rate, which clears this first.
+            self.w = window.min(self.b.len() - 2).max(1);
+            self.k = if self.stagger { self.w / 2 } else { 0 };
+            self.pre = f64::NEG_INFINITY;
+            self.b.fill(f64::NEG_INFINITY);
+        }
+        let k = self.k;
+        let pre = if v >= self.pre { v } else { self.pre };
+        let old = self.b[k + 1];
+        self.b[k] = v;
+        self.k = k + 1;
+        self.pre = pre;
+        if self.k == self.w {
+            self.turn();
+        }
+        if old > pre { old } else { pre }
+    }
+
+    #[inline(never)]
+    fn turn(&mut self) {
+        let mut m = f64::NEG_INFINITY;
+        for v in self.b[..self.w].iter_mut().rev() {
+            if *v > m {
+                m = *v;
+            }
+            *v = m;
+        }
+        self.k = 0;
+        self.pre = f64::NEG_INFINITY;
+    }
+}
+
 pub struct Limiter {
     v: [f32; ix::COUNT],
     sr: f64,
@@ -88,22 +211,28 @@ pub struct Limiter {
     rel: f64,
     smooth: f64,
     drive: f64,
+    exp_drive: Memo,
+    exp_gain: [Memo; 2],
+    lin: [Memo; 2],
+    crest_lin: Memo,
+    crest_log: Memo,
     view: [f32; view::LEN],
     reduction: f32,
     // Clean
     hold: [SlideMax; 2],
     lp: [f64; 2],
     a_lp: f64,
-    lo_max: SlideMax,
-    pk_max: SlideMax,
+    lo_max: HoldMax,
+    pk_max: HoldMax,
     w_share: usize,
     share: f64,
     k_share: f64,
     crest_ms: BoxAvg,
-    crest_pk: SlideMax,
+    crest_pk: HoldMax,
     w_crest: usize,
     crest_db: f64,
     auto_rel: f64,
+    rel_key: u64,
     tick: u32,
     auto: AutoTime,
 }
@@ -118,21 +247,27 @@ impl Default for Limiter {
             rel: 1.0,
             smooth: 1.0,
             drive: 0.0,
+            exp_drive: Memo::exp(),
+            exp_gain: [Memo::exp(); 2],
+            lin: [Memo::lin(); 2],
+            crest_lin: Memo::lin(),
+            crest_log: Memo::new(0, f64::NEG_INFINITY),
             view: [0.0; view::LEN],
             reduction: 0.0,
             hold: Default::default(),
             lp: [0.0; 2],
             a_lp: 0.0,
-            lo_max: SlideMax::default(),
-            pk_max: SlideMax::default(),
+            lo_max: HoldMax::default(),
+            pk_max: HoldMax { stagger: true, ..HoldMax::default() },
             w_share: 1,
             share: 0.0,
             k_share: 1.0,
             crest_ms: BoxAvg::default(),
-            crest_pk: SlideMax::default(),
+            crest_pk: HoldMax::default(),
             w_crest: 1,
             crest_db: 12.0,
             auto_rel: 1.0,
+            rel_key: u64::MAX,
             tick: 0,
             auto: AutoTime::default(),
         };
@@ -153,6 +288,7 @@ impl Limiter {
         self.w_share = (SHARE_WINDOW_MS * 1e-3 * self.sr).round() as usize;
         self.w_crest = ((CREST_WINDOW_MS * 1e-3 * self.sr).round() as usize).max(1);
         self.auto_rel = self.auto_release_coef();
+        self.rel_key = self.crest_db.to_bits();
     }
 
     fn attack_coef(&self) -> f64 {
@@ -207,6 +343,7 @@ impl Module for Limiter {
         self.auto.clear();
         self.auto.set_rate(self.sr);
         self.auto_rel = self.auto_release_coef();
+        self.rel_key = self.crest_db.to_bits();
         self.att = self.attack_coef();
     }
 
@@ -232,11 +369,25 @@ impl Module for Limiter {
         let mut out = [0.0f64; 2];
         let mut lvl = [FLOOR_DB; 2];
         let n = left.len().min(right.len());
+        // Peaks this far under the ceiling (1e-9 in amplitude, far above log10's rounding)
+        // leave the target at exactly 0 dB.
+        let safe = db_to_lin(ceiling) * (1.0 - 1.0e-9);
+        let mut near = [0.0f64; 2];
         for i in 0..n {
             self.drive += (drive_t - self.drive) * self.smooth;
-            let pre = db_to_lin(self.drive);
+            let pre = self.exp_drive.get(self.drive, db_to_lin);
             let x = [left[i] as f64 * pre, right[i] as f64 * pre];
-            let l = [lin_to_db(x[0].abs()), lin_to_db(x[1].abs())];
+            let ax = [x[0].abs(), x[1].abs()];
+            let peak = ax[0].max(ax[1]);
+            // Under both marks: target is exactly 0 and no channel can raise its meter.
+            let quiet = peak < safe && ax[0] < near[0] && ax[1] < near[1];
+            let l = if quiet {
+                [FLOOR_DB; 2]
+            } else {
+                near[0] = near[0].max(ax[0] * (1.0 - 1.0e-9));
+                near[1] = near[1].max(ax[1] * (1.0 - 1.0e-9));
+                [self.lin[0].get(ax[0], lin_to_db), self.lin[1].get(ax[1], lin_to_db)]
+            };
             let top = l[0].max(l[1]);
             // Clean: hold length from the bass share of the last 20 ms of peaks.
             let mut hold = 1;
@@ -257,8 +408,16 @@ impl Module for Limiter {
                 let p = self.crest_pk.push(x[0].abs().max(x[1].abs()), self.w_crest);
                 self.tick = self.tick.wrapping_add(1);
                 if self.tick.is_multiple_of(CREST_EVERY) {
-                    self.crest_db = if m2 > 1e-14 && p > 1e-7 { lin_to_db(p) - 10.0 * m2.log10() } else { 12.0 };
-                    self.auto_rel = self.auto_release_coef();
+                    self.crest_db = if m2 > 1e-14 && p > 1e-7 {
+                        self.crest_lin.get(p, lin_to_db) - 10.0 * self.crest_log.get(m2, |v| v.log10())
+                    } else {
+                        12.0
+                    };
+                    let key = self.crest_db.to_bits();
+                    if key != self.rel_key {
+                        self.rel_key = key;
+                        self.auto_rel = self.auto_release_coef();
+                    }
                 }
             }
             let rel = if auto_rel_on { self.auto_rel } else { self.rel };
@@ -275,7 +434,7 @@ impl Module for Limiter {
                 }
                 let g = self.gain[c].step(target, self.att, rel);
                 work = work.min(g);
-                y[c] = x[c] * db_to_lin(g);
+                y[c] = x[c] * self.exp_gain[c].get(g, db_to_lin);
                 out[c] = out[c].min(g);
                 lvl[c] = lvl[c].max(l[c]);
             }
@@ -306,6 +465,59 @@ impl Module for Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hold_max_matches_the_queue_bits() {
+        let mut seed = 1u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f64 / (1u32 << 24) as f64 * 2.0 - 1.0
+        };
+        for stagger in [false, true] {
+            for w in [2usize, 24, 49, 1440] {
+                let (mut h, mut s) = (HoldMax { stagger, ..HoldMax::default() }, SlideMax::default());
+                h.alloc(w + 4);
+                s.alloc(w + 4);
+                for i in 0..5000 {
+                    let v = match i % 97 {
+                        0 => 0.0,
+                        1 => -0.0,
+                        2 => f64::INFINITY,
+                        3 => f64::NEG_INFINITY,
+                        4 => f64::NAN,
+                        _ => rnd(),
+                    };
+                    assert_eq!(h.push(v, w).to_bits(), s.push(v, w).to_bits(), "w {w} stagger {stagger} i {i}");
+                }
+                h.clear();
+                s.clear();
+                for i in 0..2 * w + 5 {
+                    let v = rnd();
+                    assert_eq!(h.push(v, w).to_bits(), s.push(v, w).to_bits(), "after clear w {w} stagger {stagger} i {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn infinite_sample_leaves_the_gain_nan_until_reset() {
+        let sr = 48_000.0;
+        let sine = |i: usize| (0.01 * (std::f64::consts::TAU * 1000.0 * i as f64 / sr).sin()) as f32;
+        let mut lim = Limiter::default();
+        lim.prepare(sr as f32, 48_000);
+        lim.reset();
+        let mut l: Vec<f32> = (0..48_000).map(|i| if i == 24_000 { f32::INFINITY } else { sine(i) }).collect();
+        let mut r = l.clone();
+        lim.process(&mut l, &mut r);
+        assert!(l[..24_000].iter().any(|&v| v != 0.0), "quiet sine was not passing");
+        assert!(lim.gain[0].g.is_nan(), "gain {} is not NaN", lim.gain[0].g);
+        assert!(l[24_032..].iter().chain(&r[24_032..]).all(|&v| v == 0.0), "output came back before reset");
+        lim.reset();
+        let mut l: Vec<f32> = (0..4800).map(sine).collect();
+        let mut r = l.clone();
+        lim.process(&mut l, &mut r);
+        assert!(l.iter().any(|&v| v != 0.0), "reset did not restore the gain");
+    }
 
     #[test]
     fn no_sample_passes_the_ceiling_with_attack_zero() {
