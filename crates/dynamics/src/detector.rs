@@ -115,86 +115,219 @@ impl Memo {
 }
 
 /// Sliding maximum over the last `window` values, the same numbers as `parts::SlideMax` (the
-/// monotonic queue), cut into blocks of `window` values: the suffix maxima of the previous block
-/// and the prefix maximum of the current one give the answer in two loads and two selects, with
-/// no branch on the data. Ties go to the newest value, as in the queue, so the sign of a zero
-/// comes out the same. As in the queue, a push with a window of 1 or less is not recorded, and a
-/// change of window does not bring back the values the queue had already dropped: `first` is the
-/// oldest value the queue still holds, and it only moves forward.
+/// monotonic queue): block suffix maxima and a running maximum, and the queue itself only while a
+/// NaN is in the window, since a NaN is a barrier there and the blocks would skip it. Ties go to
+/// the newest value, as in the queue, so the sign of a zero comes out the same. As in the queue, a
+/// push with a window of 1 or less is not recorded.
 #[derive(Default)]
 pub struct BlockMax {
-    hist: Vec<f64>,
+    raw: Vec<f64>,
     suf: Vec<f64>,
+    qval: Vec<f64>,
+    qidx: Vec<u64>,
     mask: usize,
-    n: usize,
-    win: usize,
-    start: usize,
-    first: usize,
-    pre: f64,
+    n: u64,
+    first: u64,
+    split: u64,
+    run: f64,
+    qhead: usize,
+    qtail: usize,
+    qnan: u32,
+    slow: bool,
 }
 
 impl BlockMax {
     pub fn alloc(&mut self, len: usize) {
-        let cap = len.max(4).next_power_of_two();
-        self.hist = vec![0.0; cap];
-        self.suf = vec![0.0; cap];
-        self.mask = cap - 1;
+        let len = len.max(4).next_power_of_two();
+        self.raw = vec![0.0; len];
+        self.suf = vec![0.0; len];
+        self.qval = vec![0.0; len];
+        self.qidx = vec![0; len];
+        self.mask = len - 1;
         self.clear();
     }
 
-    /// Empties the history. Values from before the clear count as absent (-inf).
     pub fn clear(&mut self) {
-        self.hist.iter_mut().for_each(|v| *v = f64::NEG_INFINITY);
         self.n = 0;
-        self.win = 0;
-        self.start = 0;
         self.first = 0;
-        self.pre = f64::NEG_INFINITY;
+        self.split = 0;
+        self.run = f64::NEG_INFINITY;
+        self.qhead = 0;
+        self.qtail = 0;
+        self.qnan = 0;
+        self.slow = false;
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, v: f64, window: usize) -> f64 {
-        if self.hist.is_empty() || window <= 1 {
+        if self.raw.is_empty() || window <= 1 {
             return v;
         }
         let m = self.mask;
-        let w = window.clamp(1, m.saturating_sub(1).max(1));
-        if w != self.win {
-            self.win = w;
-            self.start = self.n;
-            self.previous(w);
-        } else if self.n - self.start == w {
-            self.start = self.n;
-            self.previous(w);
+        let w = window.min(m - 1);
+        if self.slow {
+            return self.push_queued(v, w);
         }
-        // The queue drops a value at the first push whose window no longer reaches it.
-        self.first = self.first.max((self.n + 1).saturating_sub(w));
-        let pos = self.n - self.start;
-        let base = if pos == 0 { f64::NEG_INFINITY } else { self.pre };
-        let p = if v >= base { v } else { base };
-        // Where `first` falls in the previous block, counted from its start: 1..=w, as first <= start.
-        let older = self.suf[self.first + w - self.start];
-        let out = if p >= older { p } else { older };
-        self.hist[self.n & m] = v;
-        self.pre = p;
-        self.n += 1;
+        if v.is_nan() {
+            return self.enter_slow(v, w);
+        }
+        self.push_fast(v, w)
+    }
+
+    #[inline(always)]
+    fn push_fast(&mut self, v: f64, w: usize) -> f64 {
+        let m = self.mask;
+        let n = self.n;
+        let n1 = n + 1;
+        let first = n1.saturating_sub(w as u64).max(self.first);
+        self.first = first;
+        self.raw[(n as usize) & m] = v;
+        self.n = n1;
+        if first > self.split {
+            self.scan(first, n1);
+            return self.suf[(first as usize) & m];
+        }
+        let run = if v >= self.run { v } else { self.run };
+        self.run = run;
+        if first < self.split {
+            let s = self.suf[(first as usize) & m];
+            if s > run { s } else { run }
+        } else {
+            run
+        }
+    }
+
+    #[inline(never)]
+    fn scan(&mut self, first: u64, n1: u64) {
+        let m = self.mask;
+        let mut mx = f64::NEG_INFINITY;
+        let mut j = n1;
+        while j > first {
+            j -= 1;
+            let x = self.raw[(j as usize) & m];
+            if x > mx {
+                mx = x;
+            }
+            self.suf[(j as usize) & m] = mx;
+        }
+        self.split = n1;
+        self.run = f64::NEG_INFINITY;
+    }
+
+    #[inline(always)]
+    fn push_queued(&mut self, v: f64, w: usize) -> f64 {
+        if v.is_nan() {
+            let m = self.mask;
+            let n = self.n;
+            let mut tail = self.qtail;
+            self.qval[tail] = v;
+            self.qidx[tail] = n;
+            tail = (tail + 1) & m;
+            self.qtail = tail;
+            let w = w as u64;
+            let mut head = self.qhead;
+            let mut qnan = self.qnan;
+            while head != tail && self.qidx[head] + w <= n {
+                if self.qval[head].is_nan() {
+                    qnan -= 1;
+                }
+                head = (head + 1) & m;
+            }
+            self.qhead = head;
+            self.n = n + 1;
+            self.qnan = qnan + 1;
+            return self.qval[head];
+        }
+        let out = self.queue_push(v, w);
+        if self.qnan == 0 {
+            self.leave_slow();
+        }
         out
     }
 
-    /// Suffix maxima of the `w` values recorded before `n`: the block that ends where a new
-    /// one starts. O(w), once per block and per change of window.
+    #[cold]
     #[inline(never)]
-    fn previous(&mut self, w: usize) {
+    fn enter_slow(&mut self, v: f64, w: usize) -> f64 {
         let m = self.mask;
-        let mut acc = f64::NEG_INFINITY;
-        self.suf[w] = acc;
-        for j in (0..w).rev() {
-            let x = self.hist[self.n.wrapping_sub(w - j) & m];
-            if x > acc {
-                acc = x;
-            }
-            self.suf[j] = acc;
+        let n = self.n;
+        let n1 = n + 1;
+        let first = n1.saturating_sub(w as u64).max(self.first);
+        self.first = first;
+        self.qhead = 0;
+        self.qtail = 0;
+        self.qnan = 0;
+        self.n = first;
+        let mut j = first;
+        while j < n {
+            let x = self.raw[(j as usize) & m];
+            self.queue_push(x, w);
+            j += 1;
         }
+        let out = self.queue_push(v, w);
+        self.slow = true;
+        out
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn leave_slow(&mut self) {
+        self.slow = false;
+        let m = self.mask;
+        let n1 = self.n;
+        let mut mx = f64::NEG_INFINITY;
+        let mut j = n1;
+        let mut k = self.qtail;
+        while k != self.qhead {
+            k = (k + m) & m;
+            let idx = self.qidx[k];
+            let val = self.qval[k];
+            while j > idx + 1 {
+                j -= 1;
+                let p = (j as usize) & m;
+                self.suf[p] = mx;
+                self.raw[p] = f64::NEG_INFINITY;
+            }
+            j = idx;
+            if val > mx {
+                mx = val;
+            }
+            let p = (j as usize) & m;
+            self.suf[p] = mx;
+            self.raw[p] = val;
+        }
+        self.first = j;
+        self.split = n1;
+        self.run = f64::NEG_INFINITY;
+    }
+
+    #[inline(always)]
+    fn queue_push(&mut self, v: f64, w: usize) -> f64 {
+        let m = self.mask;
+        while self.qtail != self.qhead {
+            let b = (self.qtail + m) & m;
+            if self.qval[b] <= v {
+                self.qtail = b;
+            } else {
+                break;
+            }
+        }
+        self.qval[self.qtail] = v;
+        self.qidx[self.qtail] = self.n;
+        self.qtail = (self.qtail + 1) & m;
+        let w = w as u64;
+        let mut qnan = self.qnan;
+        while self.qhead != self.qtail && self.qidx[self.qhead] + w <= self.n {
+            if self.qval[self.qhead].is_nan() {
+                qnan -= 1;
+            }
+            self.qhead = (self.qhead + 1) & m;
+        }
+        self.n += 1;
+        if v.is_nan() {
+            qnan += 1;
+        }
+        self.qnan = qnan;
+        self.qval[self.qhead]
     }
 }
 
@@ -222,12 +355,15 @@ impl GainFollower {
 
 #[cfg(test)]
 mod tests {
-    use super::BlockMax;
+    use super::{BlockMax, Detector, KEY_HP_OFF_HZ, KEY_LP_OFF_HZ};
+    use crate::keyboost::KeyBoost;
+    use crate::lin_to_db;
     use crate::parts::SlideMax;
 
-    /// The block maximum gives the queue's numbers bit for bit, signs of zero included, for any
-    /// sequence of windows: random values with many ties, windows from 0 to len + 8 (clamped as
-    /// the queue clamps), a window that changes every few pushes or rarely, and clears.
+    /// The block maximum gives the queue's numbers bit for bit, the signs of zero and of NaN
+    /// included, for any sequence of windows: random values with many ties, NaN (both signs and a
+    /// payload), both infinities, windows from 0 to len + 8 (clamped as the queue clamps), windows
+    /// that change on every push, rarely or never, and clears and allocations in between.
     #[test]
     fn block_max_equals_the_queue() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -238,32 +374,91 @@ mod tests {
             seed
         };
         for len in [4usize, 60, 484] {
-            for run in 0..6 {
-                // Runs 0 to 2 change the window every few pushes, runs 3 to 5 rarely.
-                let every: u64 = if run < 3 { 4 } else { 700 };
+            // (the window changes when `next() % every == 0`, a special value 1 push in `special`)
+            for (every, special) in [(4u64, 4u64), (1, 4), (700, 64), (u64::MAX, 4), (4, 64), (1, 64)] {
                 let (mut q, mut b) = (SlideMax::default(), BlockMax::default());
                 q.alloc(len);
                 b.alloc(len);
-                let mut window = 0usize;
+                let mut window = len / 2 + 1;
                 for step in 0..30_000 {
                     if next() % every == 0 {
                         window = next() as usize % (len + 9);
                     }
                     let r = next();
-                    let v = match r % 7 {
-                        0 => 0.0,
-                        1 => -0.0,
-                        2 => ((r >> 8) % 5) as f64,
-                        _ => ((r >> 8) % 1000) as f64 * 1e-3 - 0.5,
+                    let v = if (r >> 32) % special == 0 {
+                        [f64::NAN, -f64::NAN, f64::from_bits(0x7ff8_dead_beef_0001), f64::INFINITY, f64::NEG_INFINITY]
+                            [((r >> 8) % 5) as usize]
+                    } else {
+                        match r % 4 {
+                            0 => 0.0,
+                            1 => -0.0,
+                            2 => ((r >> 8) % 5) as f64,
+                            _ => ((r >> 8) % 1000) as f64 * 1e-3 - 0.5,
+                        }
                     };
                     let (x, y) = (q.push(v, window), b.push(v, window));
-                    assert_eq!(x.to_bits(), y.to_bits(), "len {len} run {run} step {step} window {window} value {v}");
+                    assert_eq!(x.to_bits(), y.to_bits(), "len {len} every {every} step {step} window {window} value {v}");
                     if step % 9001 == 9000 {
                         q.clear();
                         b.clear();
                     }
+                    if step % 7001 == 7000 {
+                        q.alloc(len);
+                        b.alloc(len);
+                    }
                 }
             }
         }
+        // A NaN between finite values, for each window: it blocks them, then it leaves.
+        for w in 1..=6 {
+            let (mut q, mut b) = (SlideMax::default(), BlockMax::default());
+            q.alloc(8);
+            b.alloc(8);
+            for v in [5.0, f64::NAN, 3.0, 9.0, 1.0, -f64::NAN, 2.0, 0.5, 4.0, 7.0, 6.0, 0.25, 0.125, 1.0] {
+                assert_eq!(q.push(v, w).to_bits(), b.push(v, w).to_bits(), "window {w} value {v}");
+            }
+        }
+    }
+
+    /// The review's smallest case: Key Boost Freq swept 20 Hz and 20 kHz every 128 samples at +24 dB
+    /// and Q 10 for 2 s, then the boost off. The bell runs into NaN, and the levels must be the
+    /// queue's, bit for bit.
+    #[test]
+    fn key_boost_nan_levels_equal_the_queue() {
+        let sr = 48_000.0;
+        let mut det = Detector::default();
+        det.alloc(sr);
+        det.set(sr, false, 10.0, KEY_HP_OFF_HZ, KEY_LP_OFF_HZ, 100.0);
+        // With its key filters off, the key path is the bell alone.
+        let mut bell = KeyBoost::default();
+        let mut q = [SlideMax::default(), SlideMax::default()];
+        for x in &mut q {
+            x.alloc(det.hold_len + 4);
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * 0.6 - 0.3
+        };
+        let mut nan_seen = false;
+        for blk in 0..(3 * sr as usize) / 128 {
+            // 750 blocks swept (2 s), then 375 with the boost off.
+            let freq = if blk % 2 == 0 { 20.0f32 } else { 20_000.0 };
+            let gain = if blk < 750 { 24.0f32 } else { 0.0 };
+            det.set_boost(sr, freq, gain, 10.0);
+            bell.set(freq, gain, 10.0, sr);
+            for _ in 0..128 {
+                let (kl, kr) = (noise(), noise());
+                let (a, b) = (bell.run(0, kl).abs(), bell.run(1, kr).abs());
+                nan_seen |= a.is_nan() || b.is_nan();
+                let l = [lin_to_db(q[0].push(a, det.hold_len)), lin_to_db(q[1].push(b, det.hold_len))];
+                let top = l[0].max(l[1]);
+                let want = [l[0] + (top - l[0]) * det.link, l[1] + (top - l[1]) * det.link];
+                assert_eq!(det.levels(kl, kr).map(f64::to_bits), want.map(f64::to_bits), "block {blk}");
+            }
+        }
+        assert!(nan_seen, "the case must reach NaN");
     }
 }
