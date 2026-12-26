@@ -175,8 +175,9 @@ impl Fast {
     fn run(&mut self, cmds: &[Cmd], s: f32, region: [usize; 4], clip: Option<&Cmd>) {
         self.font = FontId::DEFAULT;
         let mut clips = 0usize;
-        for cmd in cmds {
-            match cmd {
+        let mut i = 0;
+        while i < cmds.len() {
+            match &cmds[i] {
                 Cmd::StrokePoly {
                     pts,
                     color,
@@ -193,12 +194,34 @@ impl Fast {
                     scaled.extend(pts.iter().map(|p| p.mul(s)));
                     self.stroke(&scaled, *color, *width, s, region);
                     self.pts = scaled;
+                    i += 1;
                 }
                 Cmd::FillRect {
                     rect, top, bottom, ..
                 } if clips == 0 && top == bottom && finite(rect) => {
                     self.flush(s, clip);
-                    self.fill(*rect, 0.0, *top, s, region);
+                    let color = *top;
+                    let mut j = i + 1;
+                    while j < cmds.len() {
+                        match &cmds[j] {
+                            Cmd::FillRect {
+                                rect: r,
+                                top: t,
+                                bottom: b,
+                                ..
+                            } if *t == color && t == b && finite(r) => j += 1,
+                            _ => break,
+                        }
+                    }
+                    let (col, alpha, word) = (rgb(color), color.alpha_f(), color.0 & 0x00ff_ffff);
+                    if alpha > 0.0 {
+                        for c in &cmds[i..j] {
+                            if let Cmd::FillRect { rect, .. } = c {
+                                self.fill_px(*rect, 0.0, col, alpha, word, s, region);
+                            }
+                        }
+                    }
+                    i = j;
                 }
                 Cmd::FillRoundRect {
                     rect,
@@ -209,6 +232,7 @@ impl Fast {
                 } if clips == 0 && top == bottom && finite(rect) && radius.is_finite() => {
                     self.flush(s, clip);
                     self.fill(*rect, *radius, *top, s, region);
+                    i += 1;
                 }
                 other => {
                     match other {
@@ -218,6 +242,7 @@ impl Fast {
                         _ => {}
                     }
                     self.push(other.clone());
+                    i += 1;
                 }
             }
         }
@@ -331,13 +356,33 @@ impl Fast {
     /// A rectangle of one colour, `radius` in scene units, as the SDK's `sd_round` per pixel. The
     /// damage clip reaches 0.01 px past the rectangle, so inside a region its coverage is exactly 1.
     fn fill(&mut self, rect: Rect, radius: f32, color: Color, s: f32, region: [usize; 4]) {
+        let (col, alpha, word) = (rgb(color), color.alpha_f(), color.0 & 0x00ff_ffff);
+        self.fill_px(rect, radius, col, alpha, word, s, region);
+    }
+
+    fn fill_px(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        col: [f32; 3],
+        alpha: f32,
+        word: u32,
+        s: f32,
+        region: [usize; 4],
+    ) {
         let (x, y, w, h) = (rect.x * s, rect.y * s, rect.w * s, rect.h * s);
         let (cx, cy, hx, hy) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
         let r = (radius * s).min(hx).min(hy).max(0.0);
         let Some([x0, x1, y0, y1]) = self.span([x, y, x + w, y + h], region) else {
             return;
         };
-        let (col, alpha, word) = (rgb(color), color.alpha_f(), color.0 & 0x00ff_ffff);
+        if alpha <= 0.0 {
+            return;
+        }
+        if r == 0.0 {
+            self.fill_box(x0, x1, y0, y1, x, y, w, h, cx, cy, hx, hy, col, alpha, word);
+            return;
+        }
         self.qx.clear();
         self.qx
             .extend(self.xs[x0..x1].iter().map(|px| (px - cx).abs() - (hx - r)));
@@ -383,6 +428,130 @@ impl Fast {
             }
             for k in (0..a).chain(b..n) {
                 cover(&mut row[k], qxs[k], qy, r, col, alpha, word);
+            }
+        }
+    }
+
+    /// A sharp-cornered rectangle (`r == 0`): cut to the columns and rows with nonzero coverage, fill the
+    /// columns at least half a pixel inside in one go (also for a see-through colour), and cover only the
+    /// ragged edge.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_box(
+        &mut self,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cx: f32,
+        cy: f32,
+        hx: f32,
+        hy: f32,
+        col: [f32; 3],
+        alpha: f32,
+        word: u32,
+    ) {
+        // A box on whole device pixels covers its pixels exactly once: no edge work at all.
+        let whole = |v: f32| v.is_finite() && v.fract() == 0.0;
+        if whole(x)
+            && whole(y)
+            && whole(w)
+            && whole(h)
+            && w > 0.0
+            && h > 0.0
+            && x >= 0.0
+            && y >= 0.0
+            && x + w <= self.fb.width as f32
+            && y + h <= self.fb.height as f32
+        {
+            let (ax0, ay0) = (x as usize, y as usize);
+            let (ax1, ay1) = ((x + w) as usize, (y + h) as usize);
+            let (lx0, rx) = (ax0.max(x0), ax1.min(x1));
+            let (ly0, ry) = (ay0.max(y0), ay1.min(y1));
+            if lx0 < rx {
+                for yi in ly0..ry {
+                    let (start, end) = (yi * self.fb.width + lx0, yi * self.fb.width + rx);
+                    let row = &mut self.fb.pixels[start..end];
+                    if alpha == 1.0 {
+                        row.fill(word);
+                    } else if rx - lx0 == 1 {
+                        blend_px(&mut row[0], col, alpha);
+                    } else {
+                        blend_const(row, col, alpha);
+                    }
+                }
+            }
+            return;
+        }
+        let mut lo = x0;
+        let mut hi = x1;
+        while lo < hi && (self.xs[lo] - cx).abs() - hx >= 0.5 {
+            lo += 1;
+        }
+        while hi > lo && (self.xs[hi - 1] - cx).abs() - hx >= 0.5 {
+            hi -= 1;
+        }
+        if lo >= hi {
+            return;
+        }
+        self.qx.clear();
+        self.qx
+            .extend(self.xs[lo..hi].iter().map(|px| (px - cx).abs() - hx));
+        let n = self.qx.len();
+        let (mut ia, mut ib) = (0, 0);
+        for (k, &q) in self.qx.iter().enumerate() {
+            if q <= -0.5 {
+                if ib == 0 {
+                    ia = k;
+                }
+                ib = k + 1;
+            }
+        }
+        let qxs = &self.qx;
+        for yi in y0..y1 {
+            let qy = ((yi as f32 + 0.5) - cy).abs() - hy;
+            if qy >= 0.5 {
+                continue;
+            }
+            let (start, end) = (yi * self.fb.width + lo, yi * self.fb.width + hi);
+            let row = &mut self.fb.pixels[start..end];
+            if qy.is_nan() {
+                for k in 0..n {
+                    cover(&mut row[k], qxs[k], qy, 0.0, col, alpha, word);
+                }
+                continue;
+            }
+            if qy <= -0.5 {
+                if ib > ia {
+                    if alpha == 1.0 {
+                        row[ia..ib].fill(word);
+                    } else if ib - ia == 1 {
+                        blend_px(&mut row[ia], col, alpha);
+                    } else {
+                        blend_const(&mut row[ia..ib], col, alpha);
+                    }
+                }
+                for k in (0..ia).chain(ib..n) {
+                    cover(&mut row[k], qxs[k], qy, 0.0, col, alpha, word);
+                }
+            } else {
+                if ib > ia {
+                    let cov = (0.5 - qy).clamp(0.0, 1.0);
+                    let a = alpha * cov;
+                    if a > 0.0 {
+                        if ib - ia == 1 {
+                            blend_px(&mut row[ia], col, a);
+                        } else {
+                            blend_const(&mut row[ia..ib], col, a);
+                        }
+                    }
+                }
+                for k in (0..ia).chain(ib..n) {
+                    cover(&mut row[k], qxs[k], qy, 0.0, col, alpha, word);
+                }
             }
         }
     }
@@ -494,10 +663,25 @@ fn blend(dst: &mut u32, col: [f32; 3], a: f32) {
     if a <= 0.0 {
         return;
     }
+    blend_px(dst, col, a);
+}
+
+/// One pixel of [`blend_const`], for a one-pixel-wide run.
+#[inline(always)]
+fn blend_px(dst: &mut u32, col: [f32; 3], a: f32) {
     let v = *dst;
     *dst = (channel(col[0], (v >> 16) & 255, a) << 16)
         | (channel(col[1], (v >> 8) & 255, a) << 8)
         | channel(col[2], v & 255, a);
+}
+
+/// Source-over of one colour at one constant alpha over a run of pixels: the same operations as
+/// [`blend`], with no branches, so it vectorises.
+#[inline(always)]
+fn blend_const(row: &mut [u32], col: [f32; 3], a: f32) {
+    for p in row {
+        blend_px(p, col, a);
+    }
 }
 
 /// `f32::round` of a value in 0..=255, by truncation and a half test: the same result, and cheaper on x86_64.
@@ -525,8 +709,9 @@ mod tests {
         s
     }
 
-    /// The moving parts of one step: curves, boxes, a gradient, a closed outline, a clipped curve and a line.
-    fn live(step: u32) -> Scene {
+    /// The moving parts of one step: curves, boxes, a gradient, a closed outline, a clipped curve, a line,
+    /// and see-through one-pixel columns for `scale`.
+    fn live(step: u32, scale: f32) -> Scene {
         let t = step as f32 * 2.5;
         let curve: Vec<Point> = (0..60)
             .map(|i| {
@@ -548,6 +733,18 @@ mod tests {
         s.stroke_poly(vec![Point::new(214.0, 175.0), Point::new(310.0, 135.0)], C(0xffff_00ff), 3.0, false);
         s.pop_clip();
         s.line(Point::new(330.0, 150.0), Point::new(380.0, 190.0), C(0xff00_ffff), 1.0);
+        // One-device-pixel columns, like kit::columns' ragged ends, in a see-through colour. Built for
+        // `scale` directly so the test does not race other tests on the global device scale.
+        let k = scale.max(1.0);
+        for col in 20..215 {
+            let x = (col as f32 + 0.5) / k;
+            let y = 270.0 + 18.0 * ((x + t) * 0.07).sin();
+            let (top, bottom) = (y.min(300.0), y.max(300.0));
+            if bottom - top > 1e-3 {
+                let r = Rect::new(col as f32 / k, top, 1.0 / k, bottom - top);
+                s.fill_rect(r, C(0x802e_8bff), C(0x802e_8bff), true);
+            }
+        }
         s.text(Point::new(40.0, 230.0), format!("STEP {step}"), C(0xffff_ffff), 14.0, false);
         s
     }
@@ -558,10 +755,12 @@ mod tests {
     fn frames_equal_scene_canvas_bit_for_bit() {
         const A: DamageRect = DamageRect::new(20.0, 30.0, 50.0, 40.0);
         const B: DamageRect = DamageRect::new(10.3, 5.5, 89.4, 60.2);
+        const C: DamageRect = DamageRect::new(18.0, 250.0, 60.3, 30.2);
         const D: DamageRect = DamageRect::new(150.0, 100.0, 30.6, 20.2);
+        const E: DamageRect = DamageRect::new(80.2, 270.0, 50.5, 25.5);
         const ALL: DamageRect = DamageRect::new(0.0, 0.0, 1.0e4, 1.0e4);
         // (scale, layer key, live step, damage); None repaints the whole frame.
-        let steps: [(f32, u64, u32, Option<&[DamageRect]>); 8] = [
+        let steps: [(f32, u64, u32, Option<&[DamageRect]>); 13] = [
             (1.0, 1, 0, None),
             (1.0, 1, 1, Some(&[A])),
             (1.0, 1, 2, Some(&[B, D])),
@@ -570,6 +769,11 @@ mod tests {
             (1.0, 2, 5, Some(&[ALL])),
             (1.5, 2, 6, Some(&[A])),
             (1.5, 2, 7, Some(&[B])),
+            (1.25, 2, 8, Some(&[C])),
+            (1.5, 2, 9, Some(&[C, E])),
+            (2.0, 2, 10, None),
+            (2.0, 2, 11, Some(&[C])),
+            (2.0, 2, 12, Some(&[E])),
         ];
         let (cw, ch) = (super::super::WIDTH as f32, super::super::HEIGHT as f32);
         let (mut expect_canvas, mut layer_canvas) = (SceneCanvas::new(cw, ch), SceneCanvas::new(cw, ch));
@@ -578,9 +782,10 @@ mod tests {
             let (s, w, h) = frame_size(scale);
             let painted = (!fast.layer_ready(key, s, w, h))
                 .then(|| layer_canvas.frame(scale, |dl| dl.append(layer())).pixels.to_vec());
-            let got = fast.frame(key, scale, painted.as_deref(), live(step), damage).pixels.to_vec();
+            let scene = live(step, scale);
+            let got = fast.frame(key, scale, painted.as_deref(), scene.clone(), damage).pixels.to_vec();
             let expected = expect_canvas
-                .frame_damaged(scale, key, |dl| dl.append(layer()), |dl| dl.append(live(step)), damage)
+                .frame_damaged(scale, key, |dl| dl.append(layer()), |dl| dl.append(scene.clone()), damage)
                 .pixels
                 .to_vec();
             assert!(got == expected, "step {i} (scale {scale}, key {key}): Fast differs from SceneCanvas");
