@@ -86,8 +86,9 @@ pub struct Theme {
     pub over: C,
     /// Band colours, cycled for more than eight bands.
     pub bands: [C; 8],
-    /// Colours of the B1..B8 tags drawn on the spectrum. Equal to `bands` except where a band colour
-    /// is too faint on the plot (Light B2), so only the tag changes and the tabs and traces keep the band colour.
+    /// Colours of the B1..B8 tags drawn on the spectrum. Equal to `bands` except for B1 and B2 in
+    /// Light, Paper and Rose, where the band colour is too faint on the spectrum fill. Only the tag changes;
+    /// the tabs and traces keep the band colour.
     pub band_tags: [C; 8],
 }
 
