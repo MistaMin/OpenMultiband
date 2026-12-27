@@ -1756,7 +1756,7 @@ mod tests {
                 let mut unclipped: Vec<usize> = (0..clip_at).collect();
                 unclipped.extend(after_pop..scene.cmds.len());
                 let variant = invalid_variant;
-                let has_invalid = scene_index % 3 != 0;
+                let has_invalid = !scene_index.is_multiple_of(3);
                 scene_index += 1;
                 if has_invalid {
                     inject_invalid(&mut scene.cmds, &unclipped, variant);
