@@ -412,6 +412,7 @@ fn curve_hole(s: &mut Scene, points: Vec<Point>, c: Color, width: f32, hole: Opt
 /// An opaque panel and its rounded border over an opaque sharp rectangle at whole or half-device-pixel
 /// edges: four small corner fills, an outer accent fill and an inner panel fill reproduce the sharp
 /// fill and the stroke's coverage and blend exactly, without the stroke's full-box distance loop.
+/// Exact only for radius 4 or more, widths 1 and 1.5 and whole-point rectangles; another shape needs the border test first.
 fn panel_fill_border(s: &mut Scene, t: &Theme, r: R, scale: f32) {
     let exact = scale.is_finite()
         && (scale * 2.0).fract() == 0.0
@@ -434,6 +435,7 @@ fn panel_fill_border(s: &mut Scene, t: &Theme, r: R, scale: f32) {
 /// `StrokeRoundRect` with an outer accent fill and an inner fill. At whole and half scales from 2 up the stroke's
 /// partial-coverage ring lies outside the fill shape, so the two fills have the same coverage and
 /// blend as the stroke, without the stroke's distance loop over the whole box.
+/// Exact only for radius 4 or more, widths 1 and 1.5 and whole-point rectangles; another shape needs the border test first.
 fn append_panel_borders(dst: &mut Scene, src: Scene, scale: f32) {
     let fast = scale.is_finite() && scale >= 2.0 && (scale * 2.0).fract() == 0.0;
     let mut i = 0;
