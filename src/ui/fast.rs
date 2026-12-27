@@ -7,7 +7,7 @@ use goodlookindri_shell::raster::Framebuffer;
 use openplugin::core::editor::DamageRect;
 use openplugin::core::Frame;
 use openplugin::dri::goodlookindri::color::Color;
-use openplugin::dri::goodlookindri::scene::{Cmd, FontId, Point, Rect, Scene};
+use openplugin::dri::goodlookindri::scene::{Cmd, FontId, Point, Rect, Scene, Shape};
 use openplugin::dri::goodlookindri::{draw, hardware};
 use std::sync::Mutex;
 
@@ -19,6 +19,10 @@ const FULL_SHARE: f64 = 0.6;
 const CLIP_SLACK: f32 = 0.01;
 /// The most pixels a frame may have.
 const MAX_PIXELS: f32 = 64.0 * 1024.0 * 1024.0;
+/// The colour a layer starts from: the background `SceneCanvas` clears to, packed as its `clear` packs it.
+const LAYER_CLEAR: u32 = 0x0010_1214;
+/// How far a command's device box reaches past its geometry for anti-aliasing and rounding, in pixels.
+const BOX_SLACK: f32 = 2.0;
 
 /// The SDK's paint lock is private: this one serialises the frames that set the global scale.
 static PAINT: Mutex<()> = Mutex::new(());
@@ -66,6 +70,13 @@ pub struct Fast {
     batch: Scene,
     /// Scratch for a curve's scaled points.
     pts: Vec<Point>,
+    /// The scene the layer in `still` was painted from, where each of its parts starts in it, and the shape the
+    /// layer was painted for: (structure key, w, h, scale bits). `layer_patch` compares against them.
+    layer_scene: Scene,
+    layer_marks: Vec<usize>,
+    layer_shape: Option<(u64, usize, usize, u32)>,
+    /// Set by a layer patch: the next frame paints the whole frame, as after a rebuilt layer.
+    patched: bool,
 }
 
 impl Fast {
@@ -82,12 +93,101 @@ impl Fast {
             font: FontId::DEFAULT,
             batch: Scene::new(),
             pts: Vec::new(),
+            layer_scene: Scene::new(),
+            layer_marks: Vec::new(),
+            layer_shape: None,
+            patched: false,
         }
     }
 
     /// Whether the layer is valid for this key, scale and size, so it need not be painted again.
     pub fn layer_ready(&self, key: u64, scale: f32, w: usize, h: usize) -> bool {
         self.layer_for == Some((key, w, h, scale.to_bits()))
+    }
+
+    /// Keeps `scene`, with the start of each of its parts in `marks`, as the scene the layer in `still` was
+    /// painted from, for the shape (structure key, size, scale) it was painted for.
+    #[allow(clippy::too_many_arguments)]
+    pub fn keep_layer(&mut self, shape: u64, scale: f32, w: usize, h: usize, scene: Scene, marks: Vec<usize>) {
+        self.layer_shape = Some((shape, w, h, scale.to_bits()));
+        self.layer_scene = scene;
+        self.layer_marks = marks;
+    }
+
+    /// Repaints only the parts of the layer that `scene` changes, when the layer was painted for the same shape,
+    /// size and scale: true, and the layer is for `key`. False leaves the layer as it was: paint it whole.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layer_patch(&mut self, shape: u64, key: u64, scale: f32, w: usize, h: usize, scene: &Scene, marks: &[usize]) -> bool {
+        if self.layer_shape != Some((shape, w, h, scale.to_bits())) || (self.fb.width, self.fb.height) != (w, h) {
+            return false;
+        }
+        let _paint = PAINT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // SceneCanvas::begin: the scale this layer is replayed at, set as the canvas would set it.
+        draw::set_knob_scale(scale);
+        hardware::set_device_scale(scale);
+        let Some(rects) = self.layer_changes(scale, w, h, scene, marks) else {
+            return false;
+        };
+        self.paint_layer_rects(&rects, scene, scale);
+        self.patched = true;
+        self.layer_for = Some((key, w, h, scale.to_bits()));
+        true
+    }
+
+    /// The pixel rectangles where `scene` paints differently from the layer's scene. Both have the same parts (their
+    /// starts are in `marks`): a part that is the same in both is skipped; in a part that differs, the commands alike
+    /// at its start and at its end are skipped, and the rest are bounded. `None` when a full repaint is cheaper, or a
+    /// changed command has no bound.
+    fn layer_changes(&self, scale: f32, w: usize, h: usize, scene: &Scene, marks: &[usize]) -> Option<Vec<PixelRect>> {
+        if self.layer_marks.len() != marks.len() {
+            return None;
+        }
+        let (old, new) = (&self.layer_scene.cmds, &scene.cmds);
+        let mut out: Vec<PixelRect> = Vec::new();
+        for (i, &o0) in self.layer_marks.iter().enumerate() {
+            let o1 = self.layer_marks.get(i + 1).copied().unwrap_or(old.len());
+            let (n0, n1) = (marks[i], marks.get(i + 1).copied().unwrap_or(new.len()));
+            if o0 > o1 || n0 > n1 || o1 > old.len() || n1 > new.len() {
+                return None;
+            }
+            part_changes(&old[o0..o1], &new[n0..n1], scale, w, h, &mut out)?;
+        }
+        finish(out, w, h, FULL_SHARE)
+    }
+
+    /// Repaints `rects` of the layer in `still` from `scene`: each rectangle starts from the clear colour and gets the
+    /// commands whose box reaches it, painted inside it as `SceneCanvas` paints the whole layer.
+    fn paint_layer_rects(&mut self, rects: &[PixelRect], scene: &Scene, s: f32) {
+        // The layer is painted in `fb`, which is swapped with `still` for the time, and swapped back at the end.
+        std::mem::swap(&mut self.fb.pixels, &mut self.still);
+        let (width, height) = (self.fb.width, self.fb.height);
+        // A command with no bound is always kept: it may reach a rectangle.
+        let boxes: Vec<Option<[f32; 4]>> = scene.cmds.iter().map(|c| cmd_box(c, s)).collect();
+        for &(x0, y0, x1, y1) in rects {
+            for y in y0..y1 {
+                let row = y * width;
+                self.fb.pixels[row + x0..row + x1].fill(LAYER_CLEAR);
+            }
+            self.ring.clear();
+            for y in y0.saturating_sub(1)..(y1 + 1).min(height) {
+                for x in x0.saturating_sub(1)..(x1 + 1).min(width) {
+                    if x < x0 || x >= x1 || y < y0 || y >= y1 {
+                        self.ring.push((y * width + x, self.fb.pixels[y * width + x]));
+                    }
+                }
+            }
+            let mut cmds: Vec<Cmd> = Vec::new();
+            for (c, b) in scene.cmds.iter().zip(&boxes) {
+                if b.map_or(true, |b| hits(b, (x0, y0, x1, y1))) {
+                    cmds.push(c.clone());
+                }
+            }
+            self.run(&cmds, s, [x0, x1, y0, y1], Some(&clip_cmd((x0, y0, x1, y1), s)));
+            for &(i, v) in &self.ring {
+                self.fb.pixels[i] = v;
+            }
+        }
+        std::mem::swap(&mut self.fb.pixels, &mut self.still);
     }
 
     /// The frame, with `live` drawn over the layer. `layer` holds the layer's pixels when it was painted
@@ -120,8 +220,12 @@ impl Fast {
             self.fb.pixels.copy_from_slice(px);
             self.layer_for = Some((key, w, h, s.to_bits()));
         }
+        // A rebuilt or patched layer paints the whole frame, as a rebuilt layer always did; damage alone repaints
+        // only its rectangles.
+        let patched = std::mem::take(&mut self.patched);
+        let whole = rebuilt || patched;
         let partial = match damage {
-            Some(rects) if !rebuilt && self.layered => pixel_rects(rects, s, w, h),
+            Some(rects) if !whole && self.layered => pixel_rects(rects, s, w, h),
             _ => None,
         };
         match partial {
@@ -595,23 +699,180 @@ fn pixel_rects(
         if x1 <= x0 || y1 <= y0 {
             continue;
         }
-        let mut r = (x0, y0, x1, y1);
-        while let Some(i) = out
-            .iter()
-            .position(|o| r.0 <= o.2 && o.0 <= r.2 && r.1 <= o.3 && o.1 <= r.3)
-        {
-            let o = out.swap_remove(i);
-            r = (r.0.min(o.0), r.1.min(o.1), r.2.max(o.2), r.3.max(o.3));
-        }
-        out.push(r);
+        merge(&mut out, (x0, y0, x1, y1));
     }
+    finish(out, width, height, FULL_SHARE)
+}
+
+/// Adds to `out` the pixel rectangles where the command lists `a` and `b` paint differently. The commands alike at
+/// the start and at the end are skipped; the rest are bounded. `None` when a changed command has no bound.
+fn part_changes(a: &[Cmd], b: &[Cmd], scale: f32, width: usize, height: usize, out: &mut Vec<PixelRect>) -> Option<()> {
+    let head = a.iter().zip(b).take_while(|(x, y)| same(x, y)).count();
+    if head == a.len() && head == b.len() {
+        return Some(());
+    }
+    let room = a.len().min(b.len()) - head;
+    let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take(room).take_while(|(x, y)| same(x, y)).count();
+    for c in a[head..a.len() - tail].iter().chain(&b[head..b.len() - tail]) {
+        if let Some(r) = box_pixels(cmd_box(c, scale)?, width, height) {
+            merge(out, r);
+        }
+    }
+    Some(())
+}
+
+/// Adds `r` to `out`, as one rectangle with every rectangle it touches.
+fn merge(out: &mut Vec<PixelRect>, mut r: PixelRect) {
+    while let Some(i) = out
+        .iter()
+        .position(|o| r.0 <= o.2 && o.0 <= r.2 && r.1 <= o.3 && o.1 <= r.3)
+    {
+        let o = out.swap_remove(i);
+        r = (r.0.min(o.0), r.1.min(o.1), r.2.max(o.2), r.3.max(o.3));
+    }
+    out.push(r);
+}
+
+/// `out` as a frame repaints it: `None` when there are more than `MAX_PIXEL_RECTS` of them, or they cover more than
+/// `share` of the frame (a full repaint is cheaper). Otherwise sorted, so the same damage always paints the same way.
+fn finish(mut out: Vec<PixelRect>, width: usize, height: usize, share: f64) -> Option<Vec<PixelRect>> {
     let area: usize = out.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
-    if out.len() > MAX_PIXEL_RECTS || area as f64 > FULL_SHARE * (width * height) as f64 {
+    if out.len() > MAX_PIXEL_RECTS || area as f64 > share * (width * height) as f64 {
         return None;
     }
-    // A stable order, so the same damage always paints the same way.
     out.sort_unstable();
     Some(out)
+}
+
+/// The pixels a device box can reach, rounded outwards and cut to the frame; `None` when there are none.
+fn box_pixels(b: [f32; 4], width: usize, height: usize) -> Option<PixelRect> {
+    let x0 = b[0].floor().clamp(0.0, width as f32) as usize;
+    let y0 = b[1].floor().clamp(0.0, height as f32) as usize;
+    let x1 = b[2].ceil().clamp(0.0, width as f32) as usize;
+    let y1 = b[3].ceil().clamp(0.0, height as f32) as usize;
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
+/// Whether a device box reaches any pixel of `r`.
+fn hits(b: [f32; 4], r: PixelRect) -> bool {
+    b[0] < r.2 as f32 && b[2] > r.0 as f32 && b[1] < r.3 as f32 && b[3] > r.1 as f32
+}
+
+/// The device box that bounds what `c` paints at scale `s`: its geometry, grown by the stroke half width and by the
+/// reach of anti-aliasing, shadows and glyphs. `None` for a command without such a bound, or with a number not finite.
+fn cmd_box(c: &Cmd, s: f32) -> Option<[f32; 4]> {
+    let finite = |v: &[f32]| v.iter().all(|x| x.is_finite());
+    // The SDK's half width of a stroke, plus the anti-aliasing reach.
+    let reach = |w: f32| (w * s).max(1.0) * 0.5 + BOX_SLACK;
+    let rect = |r: &Rect, pad: f32| {
+        let (x0, x1) = (r.x.min(r.x + r.w), r.x.max(r.x + r.w));
+        let (y0, y1) = (r.y.min(r.y + r.h), r.y.max(r.y + r.h));
+        [x0 * s - pad, y0 * s - pad, x1 * s + pad, y1 * s + pad]
+    };
+    let poly = |p: &[Point], pad: f32| -> Option<[f32; 4]> {
+        if p.is_empty() {
+            return Some([0.0; 4]);
+        }
+        if !p.iter().all(|q| finite(&[q.x, q.y])) {
+            return None;
+        }
+        let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for q in p {
+            b = [b[0].min(q.x * s), b[1].min(q.y * s), b[2].max(q.x * s), b[3].max(q.y * s)];
+        }
+        Some([b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad])
+    };
+    match c {
+        Cmd::FillRect { rect: r, .. } | Cmd::FillRoundRect { rect: r, .. } | Cmd::FillEllipse { rect: r, .. } => {
+            finite(&[r.x, r.y, r.w, r.h]).then(|| rect(r, BOX_SLACK))
+        }
+        Cmd::StrokeRoundRect { rect: r, width, .. } | Cmd::StrokeEllipse { rect: r, width, .. } => {
+            finite(&[r.x, r.y, r.w, r.h, *width]).then(|| rect(r, reach(*width)))
+        }
+        Cmd::Line { a, b, width, .. } => poly(&[*a, *b], reach(*width)),
+        Cmd::FillPoly { pts, .. } => poly(pts, BOX_SLACK),
+        Cmd::StrokePoly { pts, width, .. } => poly(pts, reach(*width)),
+        Cmd::StrokeArc { center, radius, width, .. } => {
+            let d = radius * s + reach(*width);
+            finite(&[center.x, center.y, d]).then(|| {
+                [center.x * s - d, center.y * s - d, center.x * s + d, center.y * s + d]
+            })
+        }
+        Cmd::Shadow { shape, sigma, .. } => {
+            let r = shape.rect();
+            finite(&[r.x, r.y, r.w, r.h, *sigma]).then(|| rect(&r, (sigma * s).max(0.3) * 3.5 + BOX_SLACK))
+        }
+        Cmd::Text { at, text, size, center, .. } => {
+            if !finite(&[at.x, at.y, *size]) {
+                return None;
+            }
+            // The line's advance as the framebuffer lays it out (the same layout, so the same width), with room for
+            // overhang and rounding. The glyphs reach about 1.2 em above the baseline and 0.6 em below it.
+            let px = goodlookindri_shell::text::quantise(size * s);
+            let total = goodlookindri_shell::text::width(text, size * s);
+            let m = 0.3 * px + 3.0;
+            let x0 = if *center { at.x * s - total * 0.5 } else { at.x * s };
+            let base = at.y * s + px * goodlookindri_shell::text::MIDDLE;
+            Some([x0 - m, base - 1.25 * px - 3.0, x0 + total + m, base + 0.75 * px + 3.0])
+        }
+        _ => None,
+    }
+}
+
+/// Whether two commands paint the same. Numbers are compared by their bits, so -0.0 and 0.0 differ.
+fn same(a: &Cmd, b: &Cmd) -> bool {
+    let f = |x: f32, y: f32| x.to_bits() == y.to_bits();
+    let r = |x: &Rect, y: &Rect| f(x.x, y.x) && f(x.y, y.y) && f(x.w, y.w) && f(x.h, y.h);
+    let p = |x: &Point, y: &Point| f(x.x, y.x) && f(x.y, y.y);
+    let pts = |x: &[Point], y: &[Point]| x.len() == y.len() && x.iter().zip(y).all(|(u, v)| p(u, v));
+    let shape = |x: &Shape, y: &Shape| match (x, y) {
+        (Shape::Ellipse(u), Shape::Ellipse(v)) => r(u, v),
+        (Shape::Round(u, k), Shape::Round(v, l)) => r(u, v) && f(*k, *l),
+        _ => false,
+    };
+    match (a, b) {
+        (
+            Cmd::FillEllipse { rect: u, top: t, bottom: m, diagonal: d },
+            Cmd::FillEllipse { rect: v, top: t2, bottom: m2, diagonal: d2 },
+        ) => r(u, v) && t == t2 && m == m2 && d == d2,
+        (Cmd::StrokeEllipse { rect: u, color: c, width: w }, Cmd::StrokeEllipse { rect: v, color: c2, width: w2 }) => {
+            r(u, v) && c == c2 && f(*w, *w2)
+        }
+        (
+            Cmd::FillRoundRect { rect: u, radius: k, top: t, bottom: m, vertical: e },
+            Cmd::FillRoundRect { rect: v, radius: k2, top: t2, bottom: m2, vertical: e2 },
+        ) => r(u, v) && f(*k, *k2) && t == t2 && m == m2 && e == e2,
+        (
+            Cmd::StrokeRoundRect { rect: u, radius: k, color: c, width: w },
+            Cmd::StrokeRoundRect { rect: v, radius: k2, color: c2, width: w2 },
+        ) => r(u, v) && f(*k, *k2) && c == c2 && f(*w, *w2),
+        (Cmd::FillRect { rect: u, top: t, bottom: m, vertical: e }, Cmd::FillRect { rect: v, top: t2, bottom: m2, vertical: e2 }) => {
+            r(u, v) && t == t2 && m == m2 && e == e2
+        }
+        (Cmd::Line { a: p1, b: q1, color: c, width: w }, Cmd::Line { a: p2, b: q2, color: c2, width: w2 }) => {
+            p(p1, p2) && p(q1, q2) && c == c2 && f(*w, *w2)
+        }
+        (
+            Cmd::FillPoly { pts: u, top: t, bottom: m, diagonal: d },
+            Cmd::FillPoly { pts: v, top: t2, bottom: m2, diagonal: d2 },
+        ) => pts(u, v) && t == t2 && m == m2 && d == d2,
+        (
+            Cmd::StrokePoly { pts: u, color: c, width: w, closed: k },
+            Cmd::StrokePoly { pts: v, color: c2, width: w2, closed: k2 },
+        ) => pts(u, v) && c == c2 && f(*w, *w2) && k == k2,
+        (
+            Cmd::StrokeArc { center: u, radius: k, from: g, to: h, color: c, width: w },
+            Cmd::StrokeArc { center: v, radius: k2, from: g2, to: h2, color: c2, width: w2 },
+        ) => p(u, v) && f(*k, *k2) && f(*g, *g2) && f(*h, *h2) && c == c2 && f(*w, *w2),
+        (
+            Cmd::Text { at: u, text: x, color: c, size: z, center: e },
+            Cmd::Text { at: v, text: y, color: c2, size: z2, center: e2 },
+        ) => p(u, v) && x == y && c == c2 && f(*z, *z2) && e == e2,
+        (Cmd::Shadow { shape: u, sigma: k, color: c }, Cmd::Shadow { shape: v, sigma: k2, color: c2 }) => {
+            shape(u, v) && f(*k, *k2) && c == c2
+        }
+        _ => false,
+    }
 }
 
 /// The clip `SceneCanvas` puts around a damage rectangle: device pixels in, scene units out.
@@ -699,6 +960,9 @@ mod tests {
     use openplugin::dri::goodlookindri::color::Color as C;
     use openplugin::dri::SceneCanvas;
 
+    /// The scales the pictures are checked at: the usual ones, and the fractional ones Windows and Linux reach.
+    const PICTURE_SCALES: [f32; 10] = [1.0, 1.1, 1.333, 1.5, 1.75, 2.0, 2.0416667, 2.2916667, 2.35, 2.7];
+
     /// The static layer: a gradient ground, a box and a legend.
     fn layer() -> Scene {
         let mut s = Scene::new();
@@ -749,6 +1013,119 @@ mod tests {
         s
     }
 
+    /// The layer's clear colour is the background `SceneCanvas` clears to: an empty frame is all of it.
+    #[test]
+    fn layer_clear_is_the_canvas_background() {
+        let mut canvas = SceneCanvas::new(super::super::WIDTH as f32, super::super::HEIGHT as f32);
+        assert!(canvas.frame(1.0, |_| {}).pixels.iter().all(|&p| p == LAYER_CLEAR));
+    }
+
+    /// Pseudo-random numbers (xorshift).
+    fn next(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// One random part of a layer: four commands of the kinds the editor's layer draws, at random places.
+    fn random_part(seed: &mut u64) -> Vec<Cmd> {
+        let mut r = || (next(seed) >> 40) as f32 / 16_777_216.0;
+        let (w, h) = (super::super::WIDTH as f32, super::super::HEIGHT as f32);
+        (0..4)
+            .map(|_| {
+                let col = C(0xff00_0000 | (r() * 16_777_215.0) as u32);
+                let rect = Rect::new(r() * w, r() * h, 4.0 + r() * 120.0, 4.0 + r() * 60.0);
+                let pts: Vec<Point> = (0..3).map(|_| Point::new(r() * w, r() * h)).collect();
+                match (r() * 11.0) as u32 {
+                    0 => Cmd::FillRect { rect, top: col, bottom: col, vertical: true },
+                    1 => Cmd::FillRoundRect { rect, radius: r() * 12.0, top: col, bottom: col, vertical: false },
+                    2 => Cmd::StrokeRoundRect { rect, radius: r() * 12.0, color: col, width: 0.5 + r() * 2.5 },
+                    3 => Cmd::Line { a: pts[0], b: pts[1], color: col, width: 0.5 + r() * 2.5 },
+                    4 => Cmd::StrokePoly { pts, color: col, width: 0.5 + r() * 2.5, closed: r() < 0.5 },
+                    5 => Cmd::FillPoly { pts, top: col, bottom: col, diagonal: false },
+                    6 => Cmd::StrokeEllipse { rect, color: col, width: 0.5 + r() * 2.5 },
+                    7 => Cmd::FillEllipse { rect, top: col, bottom: col, diagonal: false },
+                    8 => Cmd::StrokeArc {
+                        center: pts[0],
+                        radius: 2.0 + r() * 30.0,
+                        from: 0.0,
+                        to: 1.0 + r() * 5.0,
+                        color: col,
+                        width: 1.0 + r() * 2.0,
+                    },
+                    9 => Cmd::Text {
+                        at: pts[0],
+                        text: format!("L{}", (r() * 99.0) as u32),
+                        color: col,
+                        size: 8.0 + (r() * 6.0).floor(),
+                        center: r() < 0.5,
+                    },
+                    _ => Cmd::Shadow { shape: Shape::Round(rect, 4.0), sigma: 1.0 + r() * 4.0, color: col },
+                }
+            })
+            .collect()
+    }
+
+    /// One random command.
+    fn random_cmd(seed: &mut u64) -> Cmd {
+        random_part(seed).remove(0)
+    }
+
+    /// The scene of `parts`, and where each part starts in it.
+    fn layer_of(parts: &[Vec<Cmd>]) -> (Scene, Vec<usize>) {
+        let (mut scene, mut marks) = (Scene::new(), Vec::new());
+        for p in parts {
+            marks.push(scene.cmds.len());
+            scene.cmds.extend(p.iter().cloned());
+        }
+        (scene, marks)
+    }
+
+    /// A patched layer equals `SceneCanvas` painting the changed layer whole: random parts change, at three scales.
+    #[test]
+    fn layer_patches_equal_whole_paints() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let (cw, ch) = (super::super::WIDTH as f32, super::super::HEIGHT as f32);
+        for scale in PICTURE_SCALES {
+            let (_, w, h) = frame_size(scale);
+            let mut parts: Vec<Vec<Cmd>> = (0..24).map(|_| random_part(&mut seed)).collect();
+            let mut canvas = SceneCanvas::new(cw, ch);
+            let mut fast = Fast::new();
+            let (scene, marks) = layer_of(&parts);
+            let first = canvas.frame(scale, |dl| dl.append(scene.clone())).pixels.to_vec();
+            fast.frame(1, scale, Some(&first), Scene::new(), None);
+            fast.keep_layer(7, scale, w, h, scene, marks);
+            let mut patched = 0;
+            for step in 0..60u64 {
+                match next(&mut seed) % 8 {
+                    0 => {
+                        let i = (next(&mut seed) % parts.len() as u64) as usize;
+                        parts[i] = random_part(&mut seed);
+                    }
+                    1..=5 => {
+                        let i = (next(&mut seed) % parts.len() as u64) as usize;
+                        let j = (next(&mut seed) % 4) as usize;
+                        parts[i][j] = random_cmd(&mut seed);
+                    }
+                    _ => {}
+                }
+                let (scene, marks) = layer_of(&parts);
+                let expect = canvas.frame(scale, |dl| dl.append(scene.clone())).pixels.to_vec();
+                let key = 100 + step;
+                let got = if fast.layer_patch(7, key, scale, w, h, &scene, &marks) {
+                    patched += 1;
+                    fast.frame(key, scale, None, Scene::new(), None).pixels.to_vec()
+                } else {
+                    fast.frame(key, scale, Some(&expect), Scene::new(), None).pixels.to_vec()
+                };
+                fast.keep_layer(7, scale, w, h, scene, marks);
+                assert!(got == expect, "step {step} at scale {scale}: the layer differs from a whole paint");
+            }
+            assert!(patched > 10, "{patched} of 60 steps patched at scale {scale}");
+        }
+    }
+
     /// `Fast` frames equal `SceneCanvas::frame_damaged` bit for bit: a first frame, damage of each kind,
     /// a new layer key, and a new scale.
     #[test]
@@ -760,7 +1137,7 @@ mod tests {
         const E: DamageRect = DamageRect::new(80.2, 270.0, 50.5, 25.5);
         const ALL: DamageRect = DamageRect::new(0.0, 0.0, 1.0e4, 1.0e4);
         // (scale, layer key, live step, damage); None repaints the whole frame.
-        let steps: [(f32, u64, u32, Option<&[DamageRect]>); 13] = [
+        let steps: [(f32, u64, u32, Option<&[DamageRect]>); 20] = [
             (1.0, 1, 0, None),
             (1.0, 1, 1, Some(&[A])),
             (1.0, 1, 2, Some(&[B, D])),
@@ -774,6 +1151,13 @@ mod tests {
             (2.0, 2, 10, None),
             (2.0, 2, 11, Some(&[C])),
             (2.0, 2, 12, Some(&[E])),
+            (1.1, 3, 13, None),
+            (1.333, 3, 14, Some(&[A, E])),
+            (1.75, 3, 15, Some(&[B])),
+            (2.0416667, 3, 16, None),
+            (2.2916667, 3, 17, Some(&[C])),
+            (2.35, 3, 18, Some(&[D])),
+            (2.7, 3, 19, Some(&[E])),
         ];
         let (cw, ch) = (super::super::WIDTH as f32, super::super::HEIGHT as f32);
         let (mut expect_canvas, mut layer_canvas) = (SceneCanvas::new(cw, ch), SceneCanvas::new(cw, ch));
