@@ -114,11 +114,21 @@ impl Memo {
     }
 }
 
-/// Sliding maximum over the last `window` values, the same numbers as `parts::SlideMax` (the
-/// monotonic queue): block suffix maxima and a running maximum, and the queue itself only while a
-/// NaN is in the window, since a NaN is a barrier there and the blocks would skip it. Ties go to
-/// the newest value, as in the queue, so the sign of a zero comes out the same. As in the queue, a
-/// push with a window of 1 or less is not recorded.
+/// Values of a pending block walked per push: short steps, so no push walks a whole window.
+const WALK: u64 = 16;
+
+/// Length of a block: half a window, at least two values.
+fn block_len(window: usize) -> u64 {
+    (window / 2).max(2) as u64
+}
+
+/// Maximum over the last `window` values, as the monotonic queue gives it (ties go to the newest).
+///
+/// The window is cut at `split`: `suf[j]` is the maximum of `raw[j..split)` for its older part, and
+/// `run` the maximum of `raw[split..n)`. The next block ends at `mid`, half a window after `split`:
+/// its suffix maxima (relative to `mid`) are walked backwards `WALK` values per push, and `rmid` is
+/// its running maximum from `mid` on. The walk is finished before the window start passes `split`;
+/// then `mid` becomes the new `split`. The queue runs only while a NaN is in the window.
 #[derive(Default)]
 pub struct BlockMax {
     raw: Vec<f64>,
@@ -130,6 +140,10 @@ pub struct BlockMax {
     first: u64,
     split: u64,
     run: f64,
+    mid: u64,
+    wpos: u64,
+    wmax: f64,
+    rmid: f64,
     qhead: usize,
     qtail: usize,
     qnan: u32,
@@ -152,6 +166,10 @@ impl BlockMax {
         self.first = 0;
         self.split = 0;
         self.run = f64::NEG_INFINITY;
+        self.mid = 0;
+        self.wpos = 0;
+        self.wmax = f64::NEG_INFINITY;
+        self.rmid = f64::NEG_INFINITY;
         self.qhead = 0;
         self.qtail = 0;
         self.qnan = 0;
@@ -183,26 +201,55 @@ impl BlockMax {
         self.first = first;
         self.raw[(n as usize) & m] = v;
         self.n = n1;
-        if first > self.split {
-            self.scan(first, n1);
-            return self.suf[(first as usize) & m];
+        if n == 0 {
+            // the first block of a run ends half a window in
+            self.mid = block_len(w);
+            self.wpos = self.mid;
         }
-        let run = if v >= self.run { v } else { self.run };
-        self.run = run;
+        self.run = if v >= self.run { v } else { self.run };
+        if n >= self.mid {
+            self.rmid = if v >= self.rmid { v } else { self.rmid };
+        }
+        if self.wpos > self.split && self.mid <= n1 {
+            let lo = self.wpos.saturating_sub(WALK).max(self.split);
+            self.walk(lo);
+        }
+        if first > self.split {
+            if first < self.mid && self.mid <= n1 {
+                // the window start has passed `split`: the walked block becomes the split
+                self.walk(first);
+                self.split = self.mid;
+                self.run = self.rmid;
+                self.mid = n1;
+            } else {
+                // the window jumped past the block: its suffix maxima now, as the queue gives them
+                // shortcut: one push may scan a whole window after a jump, upgrade to pieces if a late block shows it
+                self.split = n1;
+                self.run = f64::NEG_INFINITY;
+                self.wpos = n1;
+                self.wmax = f64::NEG_INFINITY;
+                self.walk(first);
+                self.mid = n1 + block_len(w);
+            }
+            self.wpos = self.mid;
+            self.wmax = f64::NEG_INFINITY;
+            self.rmid = f64::NEG_INFINITY;
+        }
         if first < self.split {
             let s = self.suf[(first as usize) & m];
-            if s > run { s } else { run }
+            if s > self.run { s } else { self.run }
         } else {
-            run
+            self.run
         }
     }
 
-    #[inline(never)]
-    fn scan(&mut self, first: u64, n1: u64) {
+    /// Walks the pending block's suffix maxima down to `lo`: `suf[j] = max(raw[j..mid))`.
+    #[inline(always)]
+    fn walk(&mut self, lo: u64) {
         let m = self.mask;
-        let mut mx = f64::NEG_INFINITY;
-        let mut j = n1;
-        while j > first {
+        let mut mx = self.wmax;
+        let mut j = self.wpos;
+        while j > lo {
             j -= 1;
             let x = self.raw[(j as usize) & m];
             if x > mx {
@@ -210,8 +257,8 @@ impl BlockMax {
             }
             self.suf[(j as usize) & m] = mx;
         }
-        self.split = n1;
-        self.run = f64::NEG_INFINITY;
+        self.wmax = mx;
+        self.wpos = j;
     }
 
     #[inline(always)]
@@ -240,7 +287,7 @@ impl BlockMax {
         }
         let out = self.queue_push(v, w);
         if self.qnan == 0 {
-            self.leave_slow();
+            self.leave_slow(w);
         }
         out
     }
@@ -270,7 +317,7 @@ impl BlockMax {
 
     #[cold]
     #[inline(never)]
-    fn leave_slow(&mut self) {
+    fn leave_slow(&mut self, w: usize) {
         self.slow = false;
         let m = self.mask;
         let n1 = self.n;
@@ -298,6 +345,10 @@ impl BlockMax {
         self.first = j;
         self.split = n1;
         self.run = f64::NEG_INFINITY;
+        self.mid = n1 + block_len(w);
+        self.wpos = self.mid;
+        self.wmax = f64::NEG_INFINITY;
+        self.rmid = f64::NEG_INFINITY;
     }
 
     #[inline(always)]
@@ -359,6 +410,112 @@ mod tests {
     use crate::keyboost::KeyBoost;
     use crate::lin_to_db;
     use crate::parts::SlideMax;
+
+    /// Runs `ops` (value, window; `usize::MAX` clears) through `BlockMax` and the queue, and asserts
+    /// the same bits at every push.
+    fn same_as_queue(len: usize, ops: &[(f64, usize)]) {
+        let (mut q, mut b) = (SlideMax::default(), BlockMax::default());
+        q.alloc(len);
+        b.alloc(len);
+        for (i, &(v, win)) in ops.iter().enumerate() {
+            if win == usize::MAX {
+                q.clear();
+                b.clear();
+                continue;
+            }
+            assert_eq!(b.push(v, win).to_bits(), q.push(v, win).to_bits(), "op {i} window {win} value {v}");
+        }
+    }
+
+    /// A value from `r`: ties, both zeros, infinities, NaN, and finite values of both kinds.
+    fn pick(r: u64) -> f64 {
+        match r % 16 {
+            0 => f64::NAN,
+            1 => 0.0,
+            2 => -0.0,
+            3 => f64::INFINITY,
+            4 => f64::NEG_INFINITY,
+            _ if r & 0x10 == 0 => ((r >> 8) % 5) as f64 - 2.0,
+            _ => ((r >> 8) % 1000) as f64 / 13.0 - 20.0,
+        }
+    }
+
+    fn xorshift(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    /// Every sequence of windows 0 to 3 over nine pushes, with ties, zeros and NaN among the values.
+    #[test]
+    fn short_windows_in_every_order() {
+        let vals = [2.0, -0.0, f64::NAN, 0.0, 1.0, 2.0, -1.0, -0.0, 1.0];
+        for code in 0..4usize.pow(9) {
+            let mut c = code;
+            let ops: Vec<(f64, usize)> = vals
+                .iter()
+                .map(|&v| {
+                    let w = c % 4;
+                    c /= 4;
+                    (v, w)
+                })
+                .collect();
+            same_as_queue(8, &ops);
+        }
+    }
+
+    /// The window changes once, at every push of a run: from `w0` to `w1`, growing and shrinking,
+    /// around the block ends and the walks, short windows and long ones.
+    #[test]
+    fn window_changes_at_every_position() {
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        for w0 in [2usize, 3, 4, 5, 8, 9, 16, 33, 60] {
+            for w1 in [0usize, 1, 2, 3, 4, 7, 8, 17, 30, 60, 62, 100] {
+                for change in 0..3 * w0 + 6 {
+                    let total = change + 3 * w0.max(w1) + 6;
+                    let ops: Vec<(f64, usize)> = (0..total)
+                        .map(|i| (pick(xorshift(&mut s)), if i < change { w0 } else { w1 }))
+                        .collect();
+                    same_as_queue(64, &ops);
+                }
+            }
+        }
+    }
+
+    /// A NaN burst of every length at every place in a run of one window: the queue takes over and
+    /// hands back, in the middle of a walk or not.
+    #[test]
+    fn nan_bursts_during_walks() {
+        let mut s = 0x0123_4567_89ab_cdefu64;
+        for w in [2usize, 3, 5, 8, 17, 40] {
+            for at in 0..3 * w + 4 {
+                for len in 1..=w + 1 {
+                    let ops: Vec<(f64, usize)> = (0..at + len + 3 * w + 4)
+                        .map(|i| {
+                            let v = if i >= at && i < at + len { f64::NAN } else { pick(xorshift(&mut s)) };
+                            (v, w)
+                        })
+                        .collect();
+                    same_as_queue(64, &ops);
+                }
+            }
+        }
+    }
+
+    /// `clear()` at every push of a run of one window, then the run goes on from the start.
+    #[test]
+    fn clear_during_walks() {
+        let mut s = 0x7f4a_7c15_9e37_79b9u64;
+        for w in [2usize, 3, 5, 8, 17, 40] {
+            for at in 0..3 * w + 4 {
+                let ops: Vec<(f64, usize)> = (0..at + 3 * w + 4)
+                    .map(|i| if i == at { (0.0, usize::MAX) } else { (pick(xorshift(&mut s)), w) })
+                    .collect();
+                same_as_queue(64, &ops);
+            }
+        }
+    }
 
     /// The block maximum gives the queue's numbers bit for bit, the signs of zero and of NaN
     /// included, for any sequence of windows: random values with many ties, NaN (both signs and a
