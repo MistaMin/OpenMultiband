@@ -148,6 +148,8 @@ pub struct BlockMax {
     qtail: usize,
     qnan: u32,
     slow: bool,
+    #[cfg(test)]
+    steps: u64,
 }
 
 impl BlockMax {
@@ -174,6 +176,10 @@ impl BlockMax {
         self.qtail = 0;
         self.qnan = 0;
         self.slow = false;
+        #[cfg(test)]
+        {
+            self.steps = 0;
+        }
     }
 
     #[inline(always)]
@@ -213,6 +219,13 @@ impl BlockMax {
         if self.wpos > self.split && self.mid <= n1 {
             let lo = self.wpos.saturating_sub(WALK).max(self.split);
             self.walk(lo);
+        }
+        // the window grew: end the pending block here instead, or the switch would walk most of a window at once
+        if self.mid - self.split < (w / 4) as u64 && self.mid > self.split && self.wpos == self.split && n1 - self.split >= (w / 2) as u64 && first <= self.split {
+            self.mid = n1;
+            self.wpos = n1;
+            self.wmax = f64::NEG_INFINITY;
+            self.rmid = f64::NEG_INFINITY;
         }
         if first > self.split {
             if first < self.mid && self.mid <= n1 {
@@ -256,6 +269,10 @@ impl BlockMax {
                 mx = x;
             }
             self.suf[(j as usize) & m] = mx;
+            #[cfg(test)]
+            {
+                self.steps += 1;
+            }
         }
         self.wmax = mx;
         self.wpos = j;
@@ -406,7 +423,7 @@ impl GainFollower {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockMax, Detector, KEY_HP_OFF_HZ, KEY_LP_OFF_HZ};
+    use super::{BlockMax, Detector, KEY_HP_OFF_HZ, KEY_LP_OFF_HZ, WALK};
     use crate::keyboost::KeyBoost;
     use crate::lin_to_db;
     use crate::parts::SlideMax;
@@ -617,5 +634,47 @@ mod tests {
             }
         }
         assert!(nan_seen, "the case must reach NaN");
+    }
+
+    /// A window that grows a lot at every phase: the queue's bits, and no push after the change
+    /// walks more than WALK values.
+    #[test]
+    fn window_growth_walks_at_most_walk() {
+        let mut seed = 0x6a09_e667_f3bc_c909u64;
+        for (w0, w1, ring) in [
+            (2usize, 40usize, 64usize),
+            (8, 60, 64),
+            (2, 60, 64),
+            (16, 60, 64),
+            (25, 60, 64),
+            (2, 100, 128),
+            (8, 120, 128),
+            (2, 481, 1024),
+            (8, 481, 1024),
+            (25, 481, 1024),
+            (2, 1921, 2048),
+            (8, 1921, 2048),
+        ] {
+            for change in 0..=3 * w0 + 6 {
+                let total = change + 3 * w1 + 6;
+                let (mut q, mut b) = (SlideMax::default(), BlockMax::default());
+                q.alloc(ring);
+                b.alloc(ring);
+                for i in 0..total {
+                    let win = if i < change { w0 } else { w1 };
+                    let mut v = pick(xorshift(&mut seed));
+                    if v.is_nan() {
+                        v = 1.0;
+                    }
+                    let before = b.steps;
+                    let (x, y) = (q.push(v, win), b.push(v, win));
+                    if i >= change {
+                        let walked = b.steps - before;
+                        assert!(walked <= WALK, "growth {w0}->{w1} at {change} op {i}: walked {walked}");
+                    }
+                    assert_eq!(x.to_bits(), y.to_bits(), "growth {w0}->{w1} at {change} op {i} window {win} value {v}");
+                }
+            }
+        }
     }
 }

@@ -86,6 +86,8 @@ pub struct SlideMax {
     qtail: usize,
     qnan: u32,
     slow: bool,
+    #[cfg(test)]
+    steps: u64,
 }
 
 impl SlideMax {
@@ -112,6 +114,10 @@ impl SlideMax {
         self.qtail = 0;
         self.qnan = 0;
         self.slow = false;
+        #[cfg(test)]
+        {
+            self.steps = 0;
+        }
     }
 
     #[inline(always)]
@@ -151,6 +157,13 @@ impl SlideMax {
         if self.wpos > self.split && self.mid <= n1 {
             let lo = self.wpos.saturating_sub(WALK).max(self.split);
             self.walk(lo);
+        }
+        // the window grew: end the pending block here instead, or the switch would walk most of a window at once
+        if self.mid - self.split < (w / 4) as u64 && self.mid > self.split && self.wpos == self.split && n1 - self.split >= (w / 2) as u64 && first <= self.split {
+            self.mid = n1;
+            self.wpos = n1;
+            self.wmax = f64::NEG_INFINITY;
+            self.rmid = f64::NEG_INFINITY;
         }
         if first > self.split {
             if first < self.mid && self.mid <= n1 {
@@ -194,6 +207,10 @@ impl SlideMax {
                 mx = x;
             }
             self.suf[(j as usize) & m] = mx;
+            #[cfg(test)]
+            {
+                self.steps += 1;
+            }
         }
         self.wmax = mx;
         self.wpos = j;
@@ -476,7 +493,7 @@ impl BoxAvg {
 
 #[cfg(test)]
 mod tests {
-    use super::SlideMax;
+    use super::{SlideMax, WALK};
     use std::collections::VecDeque;
 
     /// Runs `ops` (value, window; `usize::MAX` clears) through `SlideMax` and the baseline queue,
@@ -628,6 +645,67 @@ mod tests {
                     .map(|i| if i == at { (0.0, usize::MAX) } else { (pick(xorshift(&mut s)), w) })
                     .collect();
                 same_as_queue(64, &ops);
+            }
+        }
+    }
+
+    /// A window that grows a lot at every phase: the queue's bits, and no push after the change
+    /// walks more than WALK values.
+    #[test]
+    fn window_growth_walks_at_most_walk() {
+        let mut seed = 0x6a09_e667_f3bc_c909u64;
+        for (w0, w1, ring) in [
+            (2usize, 40usize, 64usize),
+            (8, 60, 64),
+            (2, 60, 64),
+            (16, 60, 64),
+            (25, 60, 64),
+            (2, 100, 128),
+            (8, 120, 128),
+            (2, 481, 1024),
+            (8, 481, 1024),
+            (25, 481, 1024),
+            (2, 1921, 2048),
+            (8, 1921, 2048),
+        ] {
+            for change in 0..=3 * w0 + 6 {
+                let total = change + 3 * w1 + 6;
+                let mut s = SlideMax::default();
+                s.alloc(ring);
+                let cap = s.mask - 1;
+                let mut q: VecDeque<(f64, u64)> = VecDeque::new();
+                let mut n = 0u64;
+                for i in 0..total {
+                    let win = if i < change { w0 } else { w1 };
+                    let mut v = pick(xorshift(&mut seed));
+                    if v.is_nan() {
+                        v = 1.0;
+                    }
+                    let before = s.steps;
+                    let got = s.push(v, win);
+                    if i >= change {
+                        let walked = s.steps - before;
+                        assert!(walked <= WALK, "growth {w0}->{w1} at {change} op {i}: walked {walked}");
+                    }
+                    let w = win.min(cap) as u64;
+                    while let Some(&(x, _)) = q.back() {
+                        if x <= v {
+                            q.pop_back();
+                        } else {
+                            break;
+                        }
+                    }
+                    q.push_back((v, n));
+                    while let Some(&(_, j)) = q.front() {
+                        if j + w <= n {
+                            q.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    n += 1;
+                    assert_eq!(got.to_bits(), q.front().unwrap().0.to_bits(), "growth {w0}->{w1} at {change} op {i}");
+                }
             }
         }
     }
