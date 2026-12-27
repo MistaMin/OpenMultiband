@@ -332,20 +332,226 @@ impl Fast {
                     radius,
                     top,
                     bottom,
-                    ..
-                } if clips == 0 && top == bottom && finite(rect) && radius.is_finite() => {
+                    vertical,
+                } if clips == 0 && finite(rect) && radius.is_finite() => {
                     self.flush(s, clip);
-                    self.fill(*rect, *radius, *top, s, region);
+                    if top == bottom {
+                        self.fill(*rect, *radius, *top, s, region);
+                    } else {
+                        let (x, y, w, h) = (rect.x * s, rect.y * s, rect.w * s, rect.h * s);
+                        let fill = Fill::grad(*top, *bottom, *vertical, x, y, w, h);
+                        let (cx, cy, hx, hy, r) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5, *radius * s);
+                        if let Some(span) = self.span([x, y, x + w, y + h], region) {
+                            let width = self.fb.width;
+                            draw_pixels(&mut self.fb.pixels, width, span, |px, py| sd_round(px, py, cx, cy, hx, hy, r), &fill);
+                        }
+                    }
+                    i += 1;
+                }
+                Cmd::StrokeRoundRect { rect, radius, color, width }
+                    if clips == 0 && finite(rect) && radius.is_finite() && width.is_finite() =>
+                {
+                    self.flush(s, clip);
+                    let (x, y, w, h) = (rect.x * s, rect.y * s, rect.w * s, rect.h * s);
+                    let hw = half_width(*width, s);
+                    let (cx, cy, hx, hy, r) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5, *radius * s);
+                    let bb = [x - hw, y - hw, x + w + hw, y + h + hw];
+                    if let Some(span) = self.span(bb, region) {
+                        let width_px = self.fb.width;
+                        draw_pixels(
+                            &mut self.fb.pixels,
+                            width_px,
+                            span,
+                            |px, py| sd_round(px, py, cx, cy, hx, hy, r).abs() - hw,
+                            &Fill::Solid(*color),
+                        );
+                    }
+                    i += 1;
+                }
+                Cmd::FillEllipse { rect, top, bottom, diagonal } if clips == 0 && finite(rect) => {
+                    self.flush(s, clip);
+                    let (x, y, w, h) = (rect.x * s, rect.y * s, rect.w * s, rect.h * s);
+                    let fill = Fill::grad(*top, *bottom, !*diagonal, x, y, w, h);
+                    let (cx, cy, a, b) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
+                    if let Some(span) = self.span([x, y, x + w, y + h], region) {
+                        let width_px = self.fb.width;
+                        draw_pixels(&mut self.fb.pixels, width_px, span, |px, py| sd_ellipse(px, py, cx, cy, a, b), &fill);
+                    }
+                    i += 1;
+                }
+                Cmd::StrokeEllipse { rect, color, width } if clips == 0 && finite(rect) && width.is_finite() => {
+                    self.flush(s, clip);
+                    let (x, y, w, h) = (rect.x * s, rect.y * s, rect.w * s, rect.h * s);
+                    let hw = half_width(*width, s);
+                    let (cx, cy, a, b) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
+                    let bb = [x - hw, y - hw, x + w + hw, y + h + hw];
+                    if let Some(span) = self.span(bb, region) {
+                        let width_px = self.fb.width;
+                        draw_pixels(
+                            &mut self.fb.pixels,
+                            width_px,
+                            span,
+                            |px, py| sd_ellipse(px, py, cx, cy, a, b).abs() - hw,
+                            &Fill::Solid(*color),
+                        );
+                    }
+                    i += 1;
+                }
+                Cmd::FillRect { rect, top, bottom, vertical } if clips == 0 && top != bottom && finite(rect) => {
+                    self.flush(s, clip);
+                    let (x, y, w, h) = (rect.x * s, rect.y * s, rect.w * s, rect.h * s);
+                    let fill = Fill::grad(*top, *bottom, *vertical, x, y, w, h);
+                    let (cx, cy, hx, hy) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
+                    if let Some(span) = self.span([x, y, x + w, y + h], region) {
+                        let width_px = self.fb.width;
+                        draw_pixels(&mut self.fb.pixels, width_px, span, |px, py| sd_round(px, py, cx, cy, hx, hy, 0.0), &fill);
+                    }
+                    i += 1;
+                }
+                Cmd::Line { a, b, color, width }
+                    if clips == 0
+                        && a.x.is_finite()
+                        && a.y.is_finite()
+                        && b.x.is_finite()
+                        && b.y.is_finite()
+                        && width.is_finite() =>
+                {
+                    self.flush(s, clip);
+                    let (a, b) = (a.mul(s), b.mul(s));
+                    let hw = half_width(*width, s);
+                    let bb = points_box(&[a, b]);
+                    let bb = [bb[0] - hw, bb[1] - hw, bb[2] + hw, bb[3] + hw];
+                    if let Some(span) = self.span(bb, region) {
+                        let width_px = self.fb.width;
+                        draw_pixels(
+                            &mut self.fb.pixels,
+                            width_px,
+                            span,
+                            |px, py| seg_dist(px, py, a, b) - hw,
+                            &Fill::Solid(*color),
+                        );
+                    }
+                    i += 1;
+                }
+                Cmd::FillPoly { pts, top, bottom, diagonal }
+                    if clips == 0 && pts.len() >= 3 && pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) =>
+                {
+                    self.flush(s, clip);
+                    let mut scaled = std::mem::take(&mut self.pts);
+                    scaled.clear();
+                    scaled.extend(pts.iter().map(|p| p.mul(s)));
+                    let bb = points_box(&scaled);
+                    let fill = Fill::grad(*top, *bottom, !*diagonal, bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1]);
+                    if let Some(span) = self.span(bb, region) {
+                        let width_px = self.fb.width;
+                        draw_pixels(
+                            &mut self.fb.pixels,
+                            width_px,
+                            span,
+                            |px, py| poly_signed(&scaled, px, py),
+                            &fill,
+                        );
+                    }
+                    self.pts = scaled;
+                    i += 1;
+                }
+                Cmd::StrokePoly { pts, color, width, closed: true }
+                    if clips == 0
+                        && pts.len() >= 2
+                        && width.is_finite()
+                        && pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) =>
+                {
+                    self.flush(s, clip);
+                    let mut scaled = std::mem::take(&mut self.pts);
+                    scaled.clear();
+                    scaled.extend(pts.iter().map(|p| p.mul(s)));
+                    let hw = half_width(*width, s);
+                    let bb = points_box(&scaled);
+                    let bb = [bb[0] - hw, bb[1] - hw, bb[2] + hw, bb[3] + hw];
+                    if let Some(span) = self.span(bb, region) {
+                        let width_px = self.fb.width;
+                        draw_pixels(
+                            &mut self.fb.pixels,
+                            width_px,
+                            span,
+                            |px, py| poly_dist(&scaled, true, px, py) - hw,
+                            &Fill::Solid(*color),
+                        );
+                    }
+                    self.pts = scaled;
+                    i += 1;
+                }
+                Cmd::StrokeArc { center, radius, from, to, color, width }
+                    if clips == 0
+                        && center.x.is_finite()
+                        && center.y.is_finite()
+                        && radius.is_finite()
+                        && from.is_finite()
+                        && to.is_finite()
+                        && width.is_finite() =>
+                {
+                    self.flush(s, clip);
+                    let (from, to) = (*from, *to);
+                    let (c, r) = (center.mul(s), *radius * s);
+                    let steps = (((to - from).abs() * r / 2.0).ceil() as usize).clamp(4, 512);
+                    let mut scaled = std::mem::take(&mut self.pts);
+                    scaled.clear();
+                    scaled.extend((0..=steps).map(|i| {
+                        let a = from + (to - from) * i as f32 / steps as f32;
+                        Point::new(c.x + r * a.cos(), c.y + r * a.sin())
+                    }));
+                    let hw = half_width(*width, s);
+                    let bb = points_box(&scaled);
+                    let bb = [bb[0] - hw, bb[1] - hw, bb[2] + hw, bb[3] + hw];
+                    if let Some(span) = self.span(bb, region) {
+                        let width_px = self.fb.width;
+                        draw_pixels(
+                            &mut self.fb.pixels,
+                            width_px,
+                            span,
+                            |px, py| poly_dist(&scaled, false, px, py) - hw,
+                            &Fill::Solid(*color),
+                        );
+                    }
+                    self.pts = scaled;
+                    i += 1;
+                }
+                Cmd::Shadow { shape, sigma, color } if clips == 0 && finite_shape(*shape) && sigma.is_finite() => {
+                    self.flush(s, clip);
+                    let sh = Sdf::new(*shape, s);
+                    let sg = (*sigma * s).max(0.3);
+                    let k = std::f32::consts::FRAC_1_SQRT_2 / sg;
+                    if let Some(span) = self.span(sh.bb(sg * 3.5), region) {
+                        let width_px = self.fb.width;
+                        shade_pixels(&mut self.fb.pixels, width_px, span, |dst, px, py, cc| {
+                            darken(dst, *color, 0.5 * erfc(sh.dist(px, py) * k) * cc);
+                        });
+                    }
                     i += 1;
                 }
                 other => {
-                    match other {
-                        Cmd::ClipRound { .. } => clips += 1,
-                        Cmd::PopClip => clips = clips.saturating_sub(1),
-                        Cmd::Font(f) => self.font = *f,
-                        _ => {}
+                    let keep = match other {
+                        Cmd::ClipRound { .. } => {
+                            clips += 1;
+                            true
+                        }
+                        Cmd::PopClip => {
+                            if clips == 0 {
+                                false
+                            } else {
+                                clips -= 1;
+                                true
+                            }
+                        }
+                        Cmd::Font(f) => {
+                            self.font = *f;
+                            true
+                        }
+                        _ => true,
+                    };
+                    if keep {
+                        self.push(other.clone());
                     }
-                    self.push(other.clone());
                     i += 1;
                 }
             }
@@ -918,6 +1124,198 @@ fn finite(r: &Rect) -> bool {
     r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()
 }
 
+fn finite_shape(shape: Shape) -> bool {
+    match shape {
+        Shape::Ellipse(r) => finite(&r),
+        Shape::Round(r, k) => finite(&r) && k.is_finite(),
+    }
+}
+
+/// The SDK's private `Fill` (raster.rs:26-45), copied exactly.
+enum Fill {
+    Solid(Color),
+    Grad { top: Color, bottom: Color, vertical: bool, bx: f32, by: f32, inv_v: f32, inv_d: f32 },
+}
+
+impl Fill {
+    fn grad(top: Color, bottom: Color, vertical: bool, bx: f32, by: f32, bw: f32, bh: f32) -> Fill {
+        if top == bottom {
+            return Fill::Solid(top);
+        }
+        Fill::Grad { top, bottom, vertical, bx, by, inv_v: 1.0 / bh.max(1e-3), inv_d: 1.0 / (bw + bh).max(1e-3) }
+    }
+    fn at(&self, x: f32, y: f32) -> Color {
+        match self {
+            Fill::Solid(c) => *c,
+            Fill::Grad { top, bottom, vertical, bx, by, inv_v, inv_d } => {
+                let t = if *vertical { (y - by) * inv_v } else { ((x - bx) + (y - by)) * inv_d };
+                top.mix(*bottom, t)
+            }
+        }
+    }
+}
+
+/// A `Shape` in device pixels: the SDK's `Sdf` (raster.rs:91-104), copied exactly.
+#[derive(Clone, Copy)]
+struct Sdf {
+    ellipse: bool,
+    cx: f32,
+    cy: f32,
+    hx: f32,
+    hy: f32,
+    r: f32,
+}
+
+impl Sdf {
+    fn new(shape: Shape, s: f32) -> Sdf {
+        let (rect, ellipse, r) = match shape {
+            Shape::Ellipse(r) => (r, true, 0.0),
+            Shape::Round(r, k) => (r, false, k),
+        };
+        Sdf {
+            ellipse,
+            cx: (rect.x + rect.w * 0.5) * s,
+            cy: (rect.y + rect.h * 0.5) * s,
+            hx: rect.w * 0.5 * s,
+            hy: rect.h * 0.5 * s,
+            r: r * s,
+        }
+    }
+    fn dist(&self, px: f32, py: f32) -> f32 {
+        if self.ellipse {
+            sd_ellipse(px, py, self.cx, self.cy, self.hx, self.hy)
+        } else {
+            sd_round(px, py, self.cx, self.cy, self.hx, self.hy, self.r)
+        }
+    }
+    fn bb(&self, pad: f32) -> [f32; 4] {
+        [self.cx - self.hx - pad, self.cy - self.hy - pad, self.cx + self.hx + pad, self.cy + self.hy + pad]
+    }
+}
+
+/// SDK raster.rs:47, copied exactly.
+fn sd_round(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let r = r.min(hx).min(hy).max(0.0);
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    let (ox, oy) = (qx.max(0.0), qy.max(0.0));
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+/// SDK raster.rs:55, copied exactly.
+fn sd_ellipse(px: f32, py: f32, cx: f32, cy: f32, a: f32, b: f32) -> f32 {
+    let (a, b) = (a.max(1e-3), b.max(1e-3));
+    let (dx, dy) = ((px - cx) / a, (py - cy) / b);
+    ((dx * dx + dy * dy).sqrt() - 1.0) * a.min(b)
+}
+
+/// SDK raster.rs:61, copied exactly.
+fn seg_dist(px: f32, py: f32, a: Point, b: Point) -> f32 {
+    let (vx, vy) = (b.x - a.x, b.y - a.y);
+    let (wx, wy) = (px - a.x, py - a.y);
+    let l2 = vx * vx + vy * vy;
+    let t = if l2 > 0.0 { ((wx * vx + wy * vy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    let (dx, dy) = (wx - vx * t, wy - vy * t);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// SDK raster.rs:70, copied exactly.
+fn poly_dist(pts: &[Point], closed: bool, px: f32, py: f32) -> f32 {
+    let n = pts.len();
+    let mut d = f32::MAX;
+    let last = if closed { n } else { n.saturating_sub(1) };
+    for i in 0..last {
+        d = d.min(seg_dist(px, py, pts[i], pts[(i + 1) % n]));
+    }
+    d
+}
+
+/// SDK raster.rs:78, copied exactly.
+fn poly_signed(pts: &[Point], px: f32, py: f32) -> f32 {
+    let n = pts.len();
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[j]);
+        if (a.y > py) != (b.y > py) && px < (b.x - a.x) * (py - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+        j = i;
+    }
+    let d = poly_dist(pts, true, px, py);
+    if inside { -d } else { d }
+}
+
+/// SDK raster.rs:150, copied exactly.
+fn erfc(x: f32) -> f32 {
+    let z = x.abs();
+    let p = 1.0 + z * (0.278393 + z * (0.230389 + z * (0.000972 + z * 0.078108)));
+    let p2 = p * p;
+    let r = 1.0 / (p2 * p2);
+    if x >= 0.0 { r } else { 2.0 - r }
+}
+
+/// The SDK's `Framebuffer::draw` (raster.rs:346-360) over `span` only; no scene clip is active.
+fn draw_pixels<D: Fn(f32, f32) -> f32>(pixels: &mut [u32], width: usize, span: [usize; 4], dist: D, fill: &Fill) {
+    let [x0, x1, y0, y1] = span;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let row = &mut pixels[y * width + x0..y * width + x1];
+        for (k, p) in row.iter_mut().enumerate() {
+            let px = (x0 + k) as f32 + 0.5;
+            let cov = (0.5 - dist(px, py)).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            blend_col(p, fill.at(px, py), cov);
+        }
+    }
+}
+
+/// The SDK's `Framebuffer::shade` (raster.rs:303-316) over `span` only, with clip coverage 1.
+fn shade_pixels<F: FnMut(&mut u32, f32, f32, f32)>(pixels: &mut [u32], width: usize, span: [usize; 4], mut f: F) {
+    let [x0, x1, y0, y1] = span;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            f(&mut pixels[y * width + x], px, py, 1.0);
+        }
+    }
+}
+
+/// Source-over of `col` at `cov`: the SDK's `blend` (raster.rs:374-380).
+#[inline(always)]
+fn blend_col(dst: &mut u32, col: Color, cov: f32) {
+    let a = col.alpha_f() * cov;
+    if a <= 0.0 {
+        return;
+    }
+    let v = *dst;
+    *dst = (channel(col.r() as f32, (v >> 16) & 255, a) << 16)
+        | (channel(col.g() as f32, (v >> 8) & 255, a) << 8)
+        | channel(col.b() as f32, v & 255, a);
+}
+
+/// Multiplies the pixel toward `col`: the SDK's `darken` (raster.rs:402-408).
+#[inline(always)]
+fn darken(dst: &mut u32, col: Color, cov: f32) {
+    let a = col.alpha_f() * cov;
+    if a <= 0.0 {
+        return;
+    }
+    let ch = |s: u8, d: u32| round_u8(d as f32 * (1.0 - a * (1.0 - s as f32 / 255.0)));
+    let v = *dst;
+    *dst = (ch(col.r(), (v >> 16) & 255) << 16) | (ch(col.g(), (v >> 8) & 255) << 8) | ch(col.b(), v & 255);
+}
+
+/// `v.round() as u32` for a non-negative value in 0..=255: the same bits, without a libcall on x86_64.
+#[inline(always)]
+fn round_u8(v: f32) -> u32 {
+    let t = v as u32;
+    t + u32::from(v - t as f32 >= 0.5)
+}
+
 fn rgb(c: Color) -> [f32; 3] {
     [c.r() as f32, c.g() as f32, c.b() as f32]
 }
@@ -1015,6 +1413,181 @@ mod tests {
         }
         s.text(Point::new(40.0, 230.0), format!("STEP {step}"), C(0xffff_ffff), 14.0, false);
         s
+    }
+
+    fn rf(seed: &mut u64) -> f32 {
+        (next(seed) >> 40) as f32 / 16_777_216.0
+    }
+
+    fn rc(seed: &mut u64) -> C {
+        let v = next(seed);
+        C(((((v >> 56) & 255) as u32) << 24) | (v as u32 & 0x00ff_ffff))
+    }
+
+    /// One random command of any kind, including gradients, closed outlines, arcs, shadows, clips and images.
+    fn random_any(seed: &mut u64, max_x: f32, max_y: f32, kind: u32) -> Cmd {
+        use openplugin::dri::goodlookindri::scene::{Blend, Image, Paint, Stops};
+        use std::sync::Arc;
+        let rect = |seed: &mut u64| {
+            Rect::new(rf(seed) * max_x, rf(seed) * max_y, (rf(seed) - 0.3) * max_x * 0.5, (rf(seed) - 0.3) * max_y * 0.5)
+        };
+        let pt = |seed: &mut u64| Point::new(rf(seed) * max_x, rf(seed) * max_y);
+        let col = |seed: &mut u64| rc(seed);
+        match kind % 18 {
+            0 => {
+                let top = col(seed);
+                let bottom = if next(seed) & 1 == 0 { top } else { col(seed) };
+                Cmd::FillRect { rect: rect(seed), top, bottom, vertical: next(seed) & 1 == 0 }
+            }
+            1 => {
+                let top = col(seed);
+                let bottom = if next(seed) & 1 == 0 { top } else { col(seed) };
+                let radius = [0.0, rf(seed) * 12.0, 1.0e6, -3.0][(next(seed) % 4) as usize];
+                Cmd::FillRoundRect { rect: rect(seed), radius, top, bottom, vertical: next(seed) & 1 == 0 }
+            }
+            2 => Cmd::StrokeRoundRect {
+                rect: rect(seed),
+                radius: [0.0, rf(seed) * 12.0, 1.0e6, -3.0][(next(seed) % 4) as usize],
+                color: col(seed),
+                width: [0.0, 1.0, rf(seed) * 4.0][(next(seed) % 3) as usize],
+            },
+            3 => {
+                let top = col(seed);
+                let bottom = if next(seed) & 1 == 0 { top } else { col(seed) };
+                Cmd::FillEllipse { rect: rect(seed), top, bottom, diagonal: next(seed) & 1 == 0 }
+            }
+            4 => Cmd::StrokeEllipse { rect: rect(seed), color: col(seed), width: [0.0, 1.0, rf(seed) * 4.0][(next(seed) % 3) as usize] },
+            5 => Cmd::Line { a: pt(seed), b: pt(seed), color: col(seed), width: [0.0, 1.0, rf(seed) * 4.0][(next(seed) % 3) as usize] },
+            6 => {
+                let n = 3 + (next(seed) % 4) as usize;
+                let pts: Vec<Point> = (0..n).map(|_| pt(seed)).collect();
+                Cmd::FillPoly { pts, top: col(seed), bottom: col(seed), diagonal: next(seed) & 1 == 0 }
+            }
+            7 => {
+                let n = 2 + (next(seed) % 4) as usize;
+                let pts: Vec<Point> = (0..n).map(|_| pt(seed)).collect();
+                Cmd::StrokePoly { pts, color: col(seed), width: rf(seed) * 4.0, closed: false }
+            }
+            8 => {
+                let n = 2 + (next(seed) % 4) as usize;
+                let pts: Vec<Point> = (0..n).map(|_| pt(seed)).collect();
+                Cmd::StrokePoly { pts, color: col(seed), width: rf(seed) * 4.0, closed: true }
+            }
+            9 => Cmd::StrokeArc {
+                center: pt(seed),
+                radius: rf(seed) * max_x.min(max_y) * 0.3,
+                from: (rf(seed) - 0.5) * 8.0,
+                to: (rf(seed) - 0.5) * 8.0,
+                color: col(seed),
+                width: [0.0, 1.0, rf(seed) * 4.0][(next(seed) % 3) as usize],
+            },
+            10 => {
+                let r = rect(seed);
+                let shape = if next(seed) & 1 == 0 { Shape::Ellipse(r) } else { Shape::Round(r, rf(seed) * 12.0) };
+                Cmd::Shadow { shape, sigma: 0.1 + rf(seed) * 5.0, color: col(seed) }
+            }
+            11 => Cmd::Text {
+                at: pt(seed),
+                text: format!("T{}", next(seed) % 100),
+                color: col(seed),
+                size: 8.0 + (next(seed) % 8) as f32,
+                center: next(seed) & 1 == 0,
+            },
+            12 => {
+                let r = rect(seed);
+                let shape = if next(seed) & 1 == 0 { Shape::Ellipse(r) } else { Shape::Round(r, rf(seed) * 12.0) };
+                let stops = Stops::two(col(seed), col(seed));
+                let paint = match next(seed) % 4 {
+                    0 => Paint::Solid(col(seed)),
+                    1 => Paint::Linear { stops, angle: rf(seed) * 3.0 },
+                    2 => Paint::Radial { stops, center: pt(seed), rx: 1.0 + rf(seed) * max_x * 0.3, ry: 1.0 + rf(seed) * max_y * 0.3, focus: pt(seed) },
+                    _ => Paint::Conic { stops, center: pt(seed), start: rf(seed) * 3.0 },
+                };
+                let blend = match next(seed) % 3 {
+                    0 => Blend::Over,
+                    1 => Blend::Add,
+                    _ => Blend::Screen,
+                };
+                Cmd::Fill { shape, paint, feather: if next(seed) & 1 == 0 { 0.0 } else { rf(seed) * 8.0 }, blend }
+            }
+            13 => {
+                let r = rect(seed);
+                let shape = if next(seed) & 1 == 0 { Shape::Ellipse(r) } else { Shape::Round(r, rf(seed) * 12.0) };
+                Cmd::InnerShadow { shape, offset: pt(seed), sigma: 0.1 + rf(seed) * 5.0, color: col(seed) }
+            }
+            14 => {
+                let img = Arc::new(Image::new(2, 2, vec![0xff33_66cc, 0x8040_80c0, 0x00ff_ffff, 0xffff_ffff]));
+                Cmd::Image { img, dest: rect(seed), opacity: rf(seed) }
+            }
+            15 => Cmd::ClipRound { rect: rect(seed), radius: rf(seed) * 12.0 },
+            16 => Cmd::PopClip,
+            _ => Cmd::Font(FontId::DEFAULT),
+        }
+    }
+
+    /// Random commands of every kind and random regions: native painters equal `Framebuffer::replay` inside
+    /// the region, leave the rest untouched (except the 1 px damage-clip ring, restored as `paint_rects` does),
+    /// at every picture scale.
+    #[test]
+    fn native_painters_equal_replay_in_region() {
+        let scales = [1.0f32, 1.1, 1.333, 1.5, 1.75, 2.0, 2.0416667, 2.2916667, 2.35, 2.7, 3.0, 4.0];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for scale in scales {
+            let (s, w, h) = frame_size(scale);
+            let (max_x, max_y) = (360.0f32, 240.0f32);
+            let cases = if scale >= 3.0 { 2 } else { 3 };
+            for case in 0..cases {
+                let mut scene = Scene::new();
+                let n = 18 + (next(&mut seed) % 6) as usize;
+                for i in 0..n {
+                    let kind = if i < 18 { i as u32 } else { (next(&mut seed) % 18) as u32 };
+                    scene.cmds.push(random_any(&mut seed, max_x, max_y, kind));
+                }
+                let start: Vec<u32> = (0..w * h).map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 8) & 0x00ff_ffff).collect();
+                let mut expected = Framebuffer::new(w, h);
+                expected.pixels.copy_from_slice(&start);
+                expected.replay(&scene, s);
+
+                let mut fast = Fast::new();
+                fast.fb = Framebuffer::new(w, h);
+                fast.xs = (0..w).map(|x| x as f32 + 0.5).collect();
+                fast.dd = vec![f32::MAX; w];
+                fast.fb.pixels.copy_from_slice(&start);
+
+                let fw = (max_x * s).min(w as f32).max(1.0) as usize;
+                let fh = (max_y * s).min(h as f32).max(1.0) as usize;
+                let rx0 = (rf(&mut seed) * (fw.saturating_sub(1)) as f32) as usize;
+                let ry0 = (rf(&mut seed) * (fh.saturating_sub(1)) as f32) as usize;
+                let x1 = (rx0 + 1 + (rf(&mut seed) * 240.0) as usize).min(w);
+                let y1 = (ry0 + 1 + (rf(&mut seed) * 180.0) as usize).min(h);
+                let region = [rx0, x1, ry0, y1];
+                let mut ring = Vec::new();
+                for y in ry0.saturating_sub(1)..(y1 + 1).min(h) {
+                    for x in rx0.saturating_sub(1)..(x1 + 1).min(w) {
+                        if x < rx0 || x >= x1 || y < ry0 || y >= y1 {
+                            ring.push((y * w + x, start[y * w + x]));
+                        }
+                    }
+                }
+                fast.run(&scene.cmds, s, region, Some(&clip_cmd((rx0, ry0, x1, y1), s)));
+                for (i, v) in ring {
+                    fast.fb.pixels[i] = v;
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = y * w + x;
+                        if x >= rx0 && x < x1 && y >= ry0 && y < y1 {
+                            assert_eq!(
+                                fast.fb.pixels[i], expected.pixels[i],
+                                "scale {scale} case {case} region {region:?} pixel ({x},{y})"
+                            );
+                        } else if fast.fb.pixels[i] != start[i] {
+                            panic!("scale {scale} case {case} region {region:?}: pixel ({x},{y}) changed outside the region");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The layer's clear colour is the background `SceneCanvas` clears to: an empty frame is all of it.
