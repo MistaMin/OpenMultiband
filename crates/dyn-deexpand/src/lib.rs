@@ -399,7 +399,7 @@ impl DeExpander {
                     k.abs()
                 };
                 // A level clearly below the block's largest so far (1e-9 relative, far above log10's error) cannot raise det_max: no log10.
-                if !(lev < det_lin[c] * (1.0 - 1.0e-9)) {
+                if lev >= det_lin[c] * (1.0 - 1.0e-9) || lev.is_nan() {
                     det_max[c] = det_max[c].max(lin_to_db(lev));
                     det_lin[c] = det_lin[c].max(lev);
                 }
