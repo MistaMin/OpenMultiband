@@ -589,6 +589,8 @@ pub struct MultibandEditor {
     spec_fixed: bool,
     key_on: bool,
     scale_changed: bool,
+    /// The device scale this window's last frame left in the SDK's global.
+    own_scale: Option<f32>,
 }
 
 type LinkDrag = (usize, f32, Vec<(usize, f32)>);
@@ -638,6 +640,7 @@ impl MultibandEditor {
             spec_fixed: false,
             key_on: false,
             scale_changed: false,
+            own_scale: None,
         };
         e.build();
         e
@@ -1506,7 +1509,8 @@ impl Editor for MultibandEditor {
 
     fn tick(&mut self, dt: f32) {
         let Some(sh) = self.shared.clone() else { return };
-        let mut changed = self.scale_changed;
+        // Another window's scale in the global shows in this one's curve fills, and this one's next frame puts its own back.
+        let mut changed = self.scale_changed || self.own_scale.is_some_and(|s| s != openplugin::dri::goodlookindri::hardware::device_scale());
         self.scale_changed = false;
         let key_now = sh.key_present();
         let written_before = self.terrain.written;
@@ -1664,7 +1668,8 @@ impl Editor for MultibandEditor {
         let damage = self.damage.pending();
         let frame = self.fast.frame(h, scale, painted, live, damage);
         self.damage.clear();
-        if openplugin::dri::goodlookindri::hardware::device_scale() != drawn_scale {
+        self.own_scale = Some(openplugin::dri::goodlookindri::hardware::device_scale());
+        if self.own_scale != Some(drawn_scale) {
             self.scale_changed = true;
         }
         frame
