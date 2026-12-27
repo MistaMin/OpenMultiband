@@ -49,46 +49,93 @@ impl Slope {
     }
 }
 
+/// Left and right, the same IEEE operation on both (never fused).
+#[derive(Clone, Copy, Default)]
+#[repr(align(16))]
+struct V([f64; 2]);
+
+impl V {
+    #[inline(always)]
+    fn splat(v: f64) -> Self {
+        Self([v, v])
+    }
+
+    #[inline(always)]
+    fn new(l: f64, r: f64) -> Self {
+        Self([l, r])
+    }
+
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self([-self.0[0], -self.0[1]])
+    }
+
+    #[inline(always)]
+    fn get(self) -> [f32; 2] {
+        [self.0[0] as f32, self.0[1] as f32]
+    }
+}
+
+impl std::ops::Add for V {
+    type Output = V;
+    #[inline(always)]
+    fn add(self, o: V) -> V {
+        V([self.0[0] + o.0[0], self.0[1] + o.0[1]])
+    }
+}
+
+impl std::ops::Sub for V {
+    type Output = V;
+    #[inline(always)]
+    fn sub(self, o: V) -> V {
+        V([self.0[0] - o.0[0], self.0[1] - o.0[1]])
+    }
+}
+
+impl std::ops::Mul for V {
+    type Output = V;
+    #[inline(always)]
+    fn mul(self, o: V) -> V {
+        V([self.0[0] * o.0[0], self.0[1] * o.0[1]])
+    }
+}
+
 /// 1-pole trapezoidal filter (used for LR2).
 #[derive(Clone, Copy, Default)]
 struct OnePole {
-    s: f64,
+    s: V,
 }
 
 impl OnePole {
-    #[inline]
-    fn lp(&mut self, x: f64, big_g: f64) -> f64 {
+    #[inline(always)]
+    fn lp(&mut self, x: V, big_g: V) -> V {
         let v = (x - self.s) * big_g;
         let y = v + self.s;
         self.s = y + v;
         y
     }
 
-    #[inline]
-    fn hp(&mut self, x: f64, big_g: f64) -> f64 {
-        x - self.lp(x, big_g)
-    }
-
     /// First-order all-pass `LP - HP`, matching `LP^2 - HP^2`.
-    #[inline]
-    fn ap(&mut self, x: f64, big_g: f64) -> f64 {
-        2.0 * self.lp(x, big_g) - x
+    #[inline(always)]
+    fn ap(&mut self, x: V, big_g: V) -> V {
+        V::splat(2.0) * self.lp(x, big_g) - x
     }
 }
 
 /// 2-pole trapezoidal SVF (Cytomic / Simper), used for LR4 and LR8.
 #[derive(Clone, Copy, Default)]
 struct Svf2 {
-    ic1: f64,
-    ic2: f64,
+    ic1: V,
+    ic2: V,
 }
 
 #[derive(Clone, Copy, Default)]
 struct SvfCoefs {
-    a1: f64,
-    a2: f64,
-    a3: f64,
-    k: f64,
+    a1: V,
+    a2: V,
+    a3: V,
+    k: V,
+    k2: V,
 }
 
 impl SvfCoefs {
@@ -97,15 +144,14 @@ impl SvfCoefs {
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
         let a3 = g * a2;
-        Self { a1, a2, a3, k }
+        Self { a1: V::splat(a1), a2: V::splat(a2), a3: V::splat(a3), k: V::splat(k), k2: V::splat(2.0 * k) }
     }
 }
 
-/// One split's coefficients for its slope, worked out once per sample and shared by both
-/// channels, the split and every all-pass cell at that split (the divisions are the cost).
+/// One split's coefficients, made again only when its smoothed `g` changes bits.
 #[derive(Clone, Copy, Default)]
 struct Coefs {
-    bg: f64,
+    bg: V,
     a: SvfCoefs,
     b: SvfCoefs,
 }
@@ -114,7 +160,7 @@ impl Coefs {
     #[inline]
     fn new(g: f64, slope: Slope) -> Self {
         match slope {
-            Slope::Db12 => Self { bg: g / (1.0 + g), ..Self::default() },
+            Slope::Db12 => Self { bg: V::splat(g / (1.0 + g)), ..Self::default() },
             Slope::Db24 => Self { a: SvfCoefs::new(g, SQRT_2), ..Self::default() },
             Slope::Db48 => Self { a: SvfCoefs::new(g, K8_A), b: SvfCoefs::new(g, K8_B), ..Self::default() },
         }
@@ -122,41 +168,45 @@ impl Coefs {
 }
 
 impl Svf2 {
-    #[inline]
-    fn tick(&mut self, x: f64, c: SvfCoefs) -> (f64, f64, f64) {
+    #[inline(always)]
+    fn tick(&mut self, x: V, c: &SvfCoefs) -> (V, V, V) {
         let v3 = x - self.ic2;
         let v1 = c.a1 * self.ic1 + c.a2 * v3;
         let v2 = self.ic2 + c.a2 * self.ic1 + c.a3 * v3;
-        self.ic1 = 2.0 * v1 - self.ic1;
-        self.ic2 = 2.0 * v2 - self.ic2;
+        self.ic1 = V::splat(2.0) * v1 - self.ic1;
+        self.ic2 = V::splat(2.0) * v2 - self.ic2;
         (v2, v1, x - c.k * v1 - v2)
     }
 
-    #[inline]
-    fn lp(&mut self, x: f64, c: SvfCoefs) -> f64 {
+    #[inline(always)]
+    fn lp(&mut self, x: V, c: &SvfCoefs) -> V {
         self.tick(x, c).0
     }
 
-    #[inline]
-    fn hp(&mut self, x: f64, c: SvfCoefs) -> f64 {
+    #[inline(always)]
+    fn hp(&mut self, x: V, c: &SvfCoefs) -> V {
         self.tick(x, c).2
     }
 
     /// Second-order all-pass `LP - k*BP + HP = x - 2*k*BP`.
-    #[inline]
-    fn ap(&mut self, x: f64, c: SvfCoefs) -> f64 {
+    #[inline(always)]
+    fn ap(&mut self, x: V, c: &SvfCoefs) -> V {
         let (_, bp, _) = self.tick(x, c);
-        x - 2.0 * c.k * bp
+        x - c.k2 * bp
     }
 }
 
-/// One two-way Linkwitz-Riley split (one channel).
+/// One two-way Linkwitz-Riley split, both channels in the two lanes. The first low-pass, the
+/// first high-pass and (at split 0) the first reference all-pass see the same input with the
+/// same coefficients from the same reset, so one filter serves all three.
 #[derive(Clone, Copy, Default)]
 struct SplitCell {
-    lp1: [OnePole; 2],
-    hp1: [OnePole; 2],
-    lp2: [Svf2; 4],
-    hp2: [Svf2; 4],
+    first: Svf2,
+    first1: OnePole,
+    lp1: OnePole,
+    hp1: OnePole,
+    lp2: [Svf2; 3],
+    hp2: [Svf2; 3],
 }
 
 impl SplitCell {
@@ -164,42 +214,37 @@ impl SplitCell {
         *self = Self::default();
     }
 
-    #[inline]
-    fn run(&mut self, x: f64, slope: Slope, c: Coefs) -> (f64, f64) {
-        match slope {
-            Slope::Db12 => {
-                let bg = c.bg;
-                let lo = self.lp1[0].lp(x, bg);
-                let lo = self.lp1[1].lp(lo, bg);
-                let hi = self.hp1[0].hp(x, bg);
-                let hi = -self.hp1[1].hp(hi, bg);
-                (lo, hi)
-            }
-            Slope::Db24 => {
-                let c = c.a;
-                let lo = self.lp2[0].lp(x, c);
-                let lo = self.lp2[1].lp(lo, c);
-                let hi = self.hp2[0].hp(x, c);
-                let hi = self.hp2[1].hp(hi, c);
-                (lo, hi)
-            }
-            Slope::Db48 => {
-                let (ca, cb) = (c.a, c.b);
-                let lo = self.lp2[0].lp(x, ca);
-                let lo = self.lp2[1].lp(lo, cb);
-                let lo = self.lp2[2].lp(lo, ca);
-                let lo = self.lp2[3].lp(lo, cb);
-                let hi = self.hp2[0].hp(x, ca);
-                let hi = self.hp2[1].hp(hi, cb);
-                let hi = self.hp2[2].hp(hi, ca);
-                let hi = self.hp2[3].hp(hi, cb);
-                (lo, hi)
-            }
+    /// `(low, high, first stage of the all-pass)`.
+    #[inline(always)]
+    fn run<const S: u8>(&mut self, x: V, c: &Coefs) -> (V, V, V) {
+        if S == 0 {
+            let bg = c.bg;
+            let first = self.first1.lp(x, bg);
+            let lo = self.lp1.lp(first, bg);
+            let h = x - first;
+            let hi = h - self.hp1.lp(h, bg);
+            (lo, hi.neg(), V::splat(2.0) * first - x)
+        } else if S == 1 {
+            let c = &c.a;
+            let (l, b, h) = self.first.tick(x, c);
+            let lo = self.lp2[0].lp(l, c);
+            let hi = self.hp2[0].hp(h, c);
+            (lo, hi, x - c.k2 * b)
+        } else {
+            let (ca, cb) = (&c.a, &c.b);
+            let (l, b, h) = self.first.tick(x, ca);
+            let lo = self.lp2[0].lp(l, cb);
+            let lo = self.lp2[1].lp(lo, ca);
+            let lo = self.lp2[2].lp(lo, cb);
+            let hi = self.hp2[0].hp(h, cb);
+            let hi = self.hp2[1].hp(hi, ca);
+            let hi = self.hp2[2].hp(hi, cb);
+            (lo, hi, x - ca.k2 * b)
         }
     }
 }
 
-/// One matched all-pass cell (one channel) matching a [`SplitCell`] at the same `g` and `slope`.
+/// One matched all-pass cell matching a [`SplitCell`] at the same `g` and `slope`.
 #[derive(Clone, Copy, Default)]
 struct ApCell {
     p1: OnePole,
@@ -211,20 +256,20 @@ impl ApCell {
         *self = Self::default();
     }
 
-    #[inline]
-    fn run(&mut self, x: f64, slope: Slope, c: Coefs) -> f64 {
-        match slope {
-            Slope::Db12 => self.p1.ap(x, c.bg),
-            Slope::Db24 => self.s2[0].ap(x, c.a),
-            Slope::Db48 => {
-                let y = self.s2[0].ap(x, c.a);
-                self.s2[1].ap(y, c.b)
-            }
+    #[inline(always)]
+    fn run<const S: u8>(&mut self, x: V, c: &Coefs) -> V {
+        if S == 0 {
+            self.p1.ap(x, c.bg)
+        } else if S == 1 {
+            self.s2[0].ap(x, &c.a)
+        } else {
+            let y = self.s2[0].ap(x, &c.a);
+            self.s2[1].ap(y, &c.b)
         }
     }
 }
 
-/// One mono N-band crossover channel plus its matched phase-reference chain.
+/// The N-band crossover (both channels in lanes) plus its matched phase-reference chain.
 #[derive(Clone, Copy, Default)]
 struct Channel {
     splits: [SplitCell; MAX_SPLITS],
@@ -260,7 +305,7 @@ pub struct Crossover {
     g_target: [f64; MAX_SPLITS],
     raw_freqs: [f32; MAX_SPLITS],
     smooth: f64,
-    ch: [Channel; 2],
+    ch: Channel,
 }
 
 impl Default for Crossover {
@@ -273,7 +318,7 @@ impl Default for Crossover {
             g_target: [0.01; MAX_SPLITS],
             raw_freqs: DEFAULT_FREQS,
             smooth: 1.0,
-            ch: [Channel::default(); 2],
+            ch: Channel::default(),
         };
         x.prepare(48_000.0);
         x
@@ -296,8 +341,7 @@ impl Crossover {
     }
 
     pub fn reset(&mut self) {
-        self.ch[0].reset();
-        self.ch[1].reset();
+        self.ch.reset();
         self.g = self.g_target;
     }
 
@@ -365,48 +409,75 @@ impl Crossover {
             ref_r[..n].copy_from_slice(in_r);
             return;
         }
+        match self.slope {
+            Slope::Db12 => self.go::<0>(in_l, in_r, out_l, out_r, ref_l, ref_r),
+            Slope::Db24 => self.go::<1>(in_l, in_r, out_l, out_r, ref_l, ref_r),
+            Slope::Db48 => self.go::<2>(in_l, in_r, out_l, out_r, ref_l, ref_r),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn go<const S: u8>(
+        &mut self,
+        in_l: &[f32],
+        in_r: &[f32],
+        out_l: &mut [Vec<f32>; MAX_BANDS],
+        out_r: &mut [Vec<f32>; MAX_BANDS],
+        ref_l: &mut [f32],
+        ref_r: &mut [f32],
+    ) {
+        let n = in_l.len();
         let splits = self.bands - 1;
         let slope = self.slope;
         let smooth = self.smooth;
         let mut coefs = [Coefs::default(); MAX_SPLITS];
+        for (g, c) in self.g.iter().zip(&mut coefs).take(splits) {
+            *c = Coefs::new(*g, slope);
+        }
+        let ch = &mut self.ch;
+        let ok = |v: f32| if v.is_finite() { v as f64 } else { 0.0 }; // ST-2: NaN in the state never leaves
+        let mut moving = true;
         for i in 0..n {
-            for ((g, &t), c) in self.g.iter_mut().zip(&self.g_target).zip(&mut coefs).take(splits) {
-                *g += (t - *g) * smooth;
-                *c = Coefs::new(*g, slope);
-            }
-            for c in 0..2 {
-                let x = if c == 0 { in_l[i] as f64 } else { in_r[i] as f64 };
-                let x = if x.is_finite() { x } else { 0.0 }; // ST-2: NaN in the state never leaves
-                let ch = &mut self.ch[c];
-                let mut bands = [0.0f64; MAX_BANDS];
-                let mut rem = x;
-                for k in 0..splits {
-                    let g = coefs[k];
-                    let (lo, hi) = ch.splits[k].run(rem, slope, g);
-                    bands[k] = lo;
-                    // Phase-align all previously peeled lower bands with split `k`.
-                    for (b, v) in bands[..k].iter_mut().enumerate() {
-                        *v = ch.ap[b][k].run(*v, slope, g);
+            if moving {
+                moving = false;
+                for ((g, &t), c) in self.g.iter_mut().zip(&self.g_target).zip(&mut coefs).take(splits) {
+                    let new = *g + (t - *g) * smooth;
+                    if new.to_bits() != g.to_bits() {
+                        *g = new;
+                        *c = Coefs::new(new, slope);
+                        moving = true;
                     }
-                    rem = hi;
-                }
-                bands[splits] = rem;
-                let mut r = x;
-                for (ap, &c) in ch.ref_ap.iter_mut().zip(&coefs).take(splits) {
-                    r = ap.run(r, slope, c);
-                }
-                if c == 0 {
-                    for b in 0..self.bands {
-                        out_l[b][i] = bands[b] as f32;
-                    }
-                    ref_l[i] = r as f32;
-                } else {
-                    for b in 0..self.bands {
-                        out_r[b][i] = bands[b] as f32;
-                    }
-                    ref_r[i] = r as f32;
                 }
             }
+            let mut rem = V::new(ok(in_l[i]), ok(in_r[i]));
+            let mut bands = [V::default(); MAX_BANDS];
+            let mut first_ap = V::default();
+            for k in 0..splits {
+                let c = &coefs[k];
+                let (lo, hi, first) = ch.splits[k].run::<S>(rem, c);
+                bands[k] = lo;
+                // Phase-align all previously peeled lower bands with split `k`.
+                for (b, v) in bands[..k].iter_mut().enumerate() {
+                    *v = ch.ap[b][k].run::<S>(*v, c);
+                }
+                if k == 0 {
+                    first_ap = first;
+                }
+                rem = hi;
+            }
+            bands[splits] = rem;
+            let mut r = if S == 2 { ch.ref_ap[0].s2[1].ap(first_ap, &coefs[0].b) } else { first_ap };
+            for (k, ap) in ch.ref_ap.iter_mut().enumerate().take(splits).skip(1) {
+                r = ap.run::<S>(r, &coefs[k]);
+            }
+            for b in 0..self.bands {
+                let v = bands[b].get();
+                out_l[b][i] = v[0];
+                out_r[b][i] = v[1];
+            }
+            let r = r.get();
+            ref_l[i] = r[0];
+            ref_r[i] = r[1];
         }
     }
 }
