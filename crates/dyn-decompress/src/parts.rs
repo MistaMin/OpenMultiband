@@ -214,12 +214,16 @@ impl Biquad {
 
 // ---------------------------------------------------------------------------------------------
 
-/// Reads the true peak: the largest magnitude among each sample and the seven values an 8x
-/// windowed-sinc reconstruction (64 taps per phase, Kaiser window) puts between it and the
-/// next sample.
+/// Reads the true peak of a stereo pair: the largest magnitude among each sample and the seven
+/// values an 8x windowed-sinc reconstruction (64 taps per phase, Kaiser window) puts between it
+/// and the next sample. Both channels share one loop, so their sums overlap in the pipeline.
 pub struct TruePeak {
-    h: [[f32; TP_TAPS]; OVERSAMPLE - 1],
-    buf: [f32; 2 * TP_TAPS],
+    /// Taps by sample: `ht[j][h][k]` is tap `j` of phase `4 * h + k`.
+    ht: [[[f32; 4]; 2]; TP_TAPS],
+    /// Largest sum of tap magnitudes over the phases, with a margin far above the rounding of a
+    /// 64-tap f32 sum: `gain` times a window peak bounds every reconstructed value.
+    gain: f32,
+    buf: [[f32; 2 * TP_TAPS]; 2],
     pos: usize,
 }
 
@@ -229,10 +233,14 @@ impl Default for TruePeak {
     }
 }
 
+// the filter below splits the phases into two groups of four lanes
+const _: () = assert!(OVERSAMPLE == 8);
+
 impl TruePeak {
     pub fn new() -> Self {
-        let mut h = [[0.0f32; TP_TAPS]; OVERSAMPLE - 1];
-        for (p, row) in h.iter_mut().enumerate() {
+        let mut ht = [[[0.0f32; 4]; 2]; TP_TAPS];
+        let mut gain = 0.0f64;
+        for p in 0..OVERSAMPLE - 1 {
             let frac = (p + 1) as f64 / OVERSAMPLE as f64;
             let mut sum = 0.0;
             let mut tmp = [0.0f64; TP_TAPS];
@@ -245,36 +253,70 @@ impl TruePeak {
                 *t = s * w;
                 sum += *t;
             }
-            for (o, t) in row.iter_mut().zip(tmp.iter()) {
-                *o = (*t / sum) as f32;
+            let mut abs_sum = 0.0;
+            for (j, t) in tmp.iter().enumerate() {
+                ht[j][p / 4][p % 4] = (*t / sum) as f32;
+                abs_sum += ht[j][p / 4][p % 4].abs() as f64;
             }
+            gain = gain.max(abs_sum);
         }
-        Self { h, buf: [0.0; 2 * TP_TAPS], pos: 0 }
+        Self { ht, gain: (gain * (1.0 + 1.0e-4)) as f32, buf: [[0.0; 2 * TP_TAPS]; 2], pos: 0 }
     }
 
     pub fn clear(&mut self) {
-        self.buf = [0.0; 2 * TP_TAPS];
+        self.buf = [[0.0; 2 * TP_TAPS]; 2];
         self.pos = 0;
     }
 
-    /// Stores `x`; returns the sample from `TP_DELAY` samples ago and the largest magnitude of
-    /// it and the seven reconstructed values after it (with `true_peak = false`, its magnitude).
+    /// False only when no reconstructed value of either channel's window that the new pair
+    /// completes can exceed `ceiling`. The windows scanned still hold the samples that leave them:
+    /// a looser bound, still valid.
     #[inline]
-    pub fn push(&mut self, x: f32, true_peak: bool) -> (f32, f32) {
-        let p = self.pos & (TP_TAPS - 1);
-        self.buf[p] = x;
-        self.buf[p + TP_TAPS] = x;
-        self.pos = (p + 1) & (TP_TAPS - 1);
-        let d = self.buf[self.pos + TP_TAPS - 1 - TP_DELAY];
-        let mut pk = d.abs();
-        if true_peak {
-            let w = &self.buf[self.pos..self.pos + TP_TAPS];
-            for row in self.h.iter() {
-                let mut v = 0.0f32;
-                for j in 0..TP_TAPS {
-                    v += w[j] * row[j];
+    fn may_exceed(&self, x: [f32; 2], ceiling: f32) -> bool {
+        const ABS: u32 = 0x7fff_ffff;
+        let mut m = [x[0].to_bits() & ABS, x[1].to_bits() & ABS, 0, 0, 0, 0, 0, 0];
+        for w in &self.buf {
+            for c in w[self.pos..self.pos + TP_TAPS].chunks_exact(8) {
+                for (lane, v) in m.iter_mut().zip(c) {
+                    *lane = (*lane).max(v.to_bits() & ABS);
                 }
-                pk = pk.max(v.abs());
+            }
+        }
+        let peak = f32::from_bits(m.iter().fold(0, |a, &b| a.max(b)));
+        // the absolute term covers the rounding of denormal products
+        !(peak * self.gain + f32::MIN_POSITIVE < ceiling)
+    }
+
+    /// Stores the pair `x`; returns, per channel, the sample from `TP_DELAY` samples ago and the
+    /// largest magnitude of it and, when `need`, the seven reconstructed values after it.
+    #[inline]
+    pub fn push(&mut self, x: [f32; 2], need: bool) -> ([f32; 2], [f32; 2]) {
+        let p = self.pos & (TP_TAPS - 1);
+        for (w, &v) in self.buf.iter_mut().zip(&x) {
+            w[p] = v;
+            w[p + TP_TAPS] = v;
+        }
+        self.pos = (p + 1) & (TP_TAPS - 1);
+        let pos = self.pos;
+        let d = [self.buf[0][pos + TP_TAPS - 1 - TP_DELAY], self.buf[1][pos + TP_TAPS - 1 - TP_DELAY]];
+        let mut pk = [d[0].abs(), d[1].abs()];
+        if need {
+            let w = [&self.buf[0][pos..pos + TP_TAPS], &self.buf[1][pos..pos + TP_TAPS]];
+            let mut acc = [[[0.0f32; 4]; 2]; 2];
+            for j in 0..TP_TAPS {
+                for c in 0..2 {
+                    for h in 0..2 {
+                        for k in 0..4 {
+                            acc[c][h][k] += w[c][j] * self.ht[j][h][k];
+                        }
+                    }
+                }
+            }
+            // lane 7 is phase 7, whose taps are all zero: it reads 0 and keeps the halves whole
+            for c in 0..2 {
+                for a in acc[c].iter().flatten() {
+                    pk[c] = pk[c].max(a.abs());
+                }
             }
         }
         (d, pk)
@@ -292,7 +334,7 @@ impl TruePeak {
 /// the ceiling. The delay is the same whether the limiter is engaged or not.
 #[derive(Default)]
 pub struct Limiter {
-    tp: [TruePeak; 2],
+    tp: TruePeak,
     dl: [Delay; 2],
     smin: SlideMax,
     ring: Vec<f64>,
@@ -320,8 +362,7 @@ impl Limiter {
     }
 
     pub fn clear(&mut self) {
-        self.tp[0].clear();
-        self.tp[1].clear();
+        self.tp.clear();
         self.dl[0].clear();
         self.dl[1].clear();
         self.smin.clear();
@@ -344,9 +385,10 @@ impl Limiter {
         if self.ring.is_empty() {
             return (l, r, 1.0);
         }
-        let (dl, pa) = self.tp[0].push(l, true_peak && on);
-        let (dr, pb) = self.tp[1].push(r, true_peak && on);
-        let pk = pa.max(pb);
+        // a reconstruction skipped here reads at most the ceiling; push stores the pair either way
+        let need = true_peak && on && self.tp.may_exceed([l, r], ceiling);
+        let (d, pk) = self.tp.push([l, r], need);
+        let pk = pk[0].max(pk[1]);
         let t = if on && pk > ceiling { (ceiling / pk) as f64 } else { 1.0 };
         let m = -self.smin.push(-t, self.w + 1);
         self.rel = m.min(self.rel + (1.0 - self.rel) * self.krel);
@@ -364,8 +406,8 @@ impl Limiter {
             self.ones = 0;
         }
         let g = ((self.sum / self.w as f64) as f32).clamp(0.0, 1.0);
-        let mut yl = self.dl[0].push(dl, self.w - 1) * g;
-        let mut yr = self.dl[1].push(dr, self.w - 1) * g;
+        let mut yl = self.dl[0].push(d[0], self.w - 1) * g;
+        let mut yr = self.dl[1].push(d[1], self.w - 1) * g;
         if on {
             // rounding guard only: by construction the samples are already within the ceiling
             yl = yl.clamp(-ceiling, ceiling);
