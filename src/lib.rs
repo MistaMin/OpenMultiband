@@ -354,6 +354,7 @@ pub struct OpenMultiband {
     dip: f32,
     dip_step: f32,
     autogain: autogain::AutoGain,
+    offline: bool,
     delta: bool,
     delta_mix: f32,
     delta_step: f32,
@@ -439,6 +440,7 @@ impl Default for OpenMultiband {
             dip: 1.0,
             dip_step: 1.0,
             autogain: autogain::AutoGain::new(48_000.0, false),
+            offline: false,
             delta: false,
             delta_mix: 0.0,
             delta_step: 1.0,
@@ -460,8 +462,8 @@ impl Default for OpenMultiband {
 }
 
 impl OpenMultiband {
-    /// Lands every glide and every measured state on its target, so a pass after prepare or
-    /// reset starts the same each time (offline bounces must match).
+    /// Lands every glide on its target, so a pass after prepare or reset starts the same each time
+    /// (offline bounces must match). Auto Gain has its own rule: `restart_auto_gain`.
     fn snap_glides(&mut self) {
         self.delta_mix = if self.delta { 1.0 } else { 0.0 };
         let active = self.bands_active;
@@ -476,10 +478,15 @@ impl OpenMultiband {
             };
         }
         self.dip = 1.0;
-        self.autogain = autogain::AutoGain::new(self.sample_rate, self.values[P_AUTO_GAIN] >= 0.5);
         self.in_gain = self.in_gain_target;
         self.out_gain = self.out_gain_target;
         self.key_hold = 0;
+    }
+
+    /// An export starts with nothing learned before it, so each one is the same. Playback keeps what
+    /// Auto Gain has learned: hosts reset at every start and every seek.
+    fn restart_auto_gain(&mut self) {
+        self.autogain = autogain::AutoGain::new(self.sample_rate, self.values[P_AUTO_GAIN] >= 0.5);
     }
 
     fn topology_pending(&self) -> bool {
@@ -822,6 +829,7 @@ impl Plugin for OpenMultiband {
             self.apply_topology();
         }
         self.snap_glides();
+        self.restart_auto_gain();
         self.shared.set_sample_rate(self.sample_rate);
     }
 
@@ -848,6 +856,9 @@ impl Plugin for OpenMultiband {
         self.pre_delay[0].clear();
         self.pre_delay[1].clear();
         self.snap_glides();
+        if self.offline {
+            self.restart_auto_gain();
+        }
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
@@ -953,6 +964,10 @@ impl Plugin for OpenMultiband {
     }
 
     fn set_offline(&mut self, offline: bool) {
+        if offline && !self.offline {
+            self.restart_auto_gain();
+        }
+        self.offline = offline;
         for b in &mut self.bands {
             for s in &mut b.sections {
                 s.module.set_offline(offline);
@@ -1355,7 +1370,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_after_reset_matches_a_fresh_instance_with_auto_gain() {
+    fn a_bounce_after_reset_matches_a_fresh_instance_with_auto_gain() {
         let fresh = || {
             let mut p = OpenMultiband::default();
             p.set_param("autoGain", 1.0);
@@ -1363,7 +1378,8 @@ mod tests {
             p.prepare(48_000.0, 512, 2);
             p
         };
-        let pass = |p: &mut OpenMultiband| {
+        let bounce = |p: &mut OpenMultiband| {
+            p.set_offline(true);
             p.reset();
             let mut l: Vec<f32> = (0..4096).map(|i| 0.0005 * (i as f32 * 0.01).sin()).collect();
             let mut r = l.clone();
@@ -1379,7 +1395,7 @@ mod tests {
             let mut r = l.clone();
             block(&mut played, &mut l, &mut r);
         }
-        assert_eq!(pass(&mut played), pass(&mut fresh()), "a bounce after reset must not depend on what played before");
+        assert_eq!(bounce(&mut played), bounce(&mut fresh()), "a bounce after reset must not depend on what played before");
     }
 
     #[test]

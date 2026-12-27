@@ -86,3 +86,87 @@ fn zero_latency_switch_completes_inside_a_large_block() {
     let silent = bufs[0].iter().filter(|v| **v == 0.0).count();
     assert!(silent < 600 && bufs[0][3000..].iter().any(|v| v.abs() > 0.01), "{silent} silent samples");
 }
+
+/// One pass of quiet tone, in blocks of 512.
+fn quiet_pass(plugin: &mut OpenMultiband) -> Vec<f32> {
+    let mut out = Vec::new();
+    for b in 0..20 {
+        let tone: Vec<f32> = (0..512).map(|i| 0.02 * ((b * 512 + i) as f32 * 0.05).sin()).collect();
+        let mut buffers = vec![tone.clone(), tone];
+        run(plugin, &mut buffers, 512);
+        out.append(&mut buffers[0]);
+    }
+    out
+}
+
+fn auto_gain_12_db_too_loud() -> OpenMultiband {
+    let mut plugin = OpenMultiband::default();
+    plugin.set_param("autoGain", 1.0);
+    plugin.set_param("output", 12.0);
+    plugin.prepare(48000.0, 512, 2);
+    plugin
+}
+
+/// A CLAP host renders on the instance that played before: the export must not start with the gain
+/// learned from playback or from the export before it. Not every host resets, or goes back to real time.
+#[test]
+fn every_export_starts_as_a_fresh_instance_with_auto_gain() {
+    let export = |plugin: &mut OpenMultiband| {
+        plugin.set_offline(true);
+        plugin.reset();
+        quiet_pass(plugin)
+    };
+    let first = export(&mut auto_gain_12_db_too_loud());
+    let mut plugin = auto_gain_12_db_too_loud();
+    quiet_pass(&mut plugin);
+    assert!(export(&mut plugin) == first, "after playback");
+    assert!(export(&mut plugin) == first, "again, still offline");
+    plugin.set_offline(false);
+    plugin.reset();
+    quiet_pass(&mut plugin);
+    assert!(export(&mut plugin) == first, "after an export and playback");
+
+    let mut plugin = auto_gain_12_db_too_loud();
+    quiet_pass(&mut plugin);
+    plugin.set_offline(true);
+    // The delay still holds the tone from before, 12 dB up (0.08) as long as nothing is learned.
+    let peak = quiet_pass(&mut plugin)[..64].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak > 0.06, "without a reset: {peak}, the learned gain gives 0.02");
+}
+
+/// Hosts reset at every start of playback and every seek: what Auto Gain learned by then stays.
+#[test]
+fn playback_keeps_what_auto_gain_has_learned() {
+    let mut plugin = auto_gain_12_db_too_loud();
+    for _ in 0..5 {
+        quiet_pass(&mut plugin);
+    }
+    for start in 1..=3 {
+        plugin.reset();
+        let peak = quiet_pass(&mut plugin).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 0.04, "start {start}: {peak}, the input has 0.02 and without the learned gain it is 0.08");
+    }
+}
+
+/// A new sample rate measures again; switching Auto Gain off and on does not, it only stops applying the gain.
+#[test]
+fn a_new_rate_forgets_what_auto_gain_has_learned_and_the_switch_does_not() {
+    let peak = |plugin: &mut OpenMultiband| quiet_pass(plugin).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let mut plugin = auto_gain_12_db_too_loud();
+    for _ in 0..5 {
+        quiet_pass(&mut plugin);
+    }
+    for (on, low, high) in [(0.0, 0.07, 0.09), (1.0, 0.01, 0.04)] {
+        plugin.set_param("autoGain", on);
+        quiet_pass(&mut plugin); // the 50 ms glide
+        plugin.reset();
+        let peak = peak(&mut plugin);
+        assert!(peak > low && peak < high, "Auto Gain {on}: {peak}");
+    }
+    let mut fresh = auto_gain_12_db_too_loud();
+    for p in [&mut plugin, &mut fresh] {
+        p.prepare(44100.0, 512, 2);
+        p.reset();
+    }
+    assert!(quiet_pass(&mut plugin) == quiet_pass(&mut fresh), "after a change of sample rate");
+}

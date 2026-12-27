@@ -12,6 +12,8 @@
   and Escape no longer opens a second menu.
 - Windows and Linux: a control's hover highlight clears when the pointer leaves the editor.
 - Times below 1 ms show two decimals.
+- With Auto Gain on, playback keeps the gain it has learned from one start to the next, where every press of play
+  started measuring again. Every export still starts the same, whatever was played before it.
 
 ## 1.0.1 (2026-11-29)
 
