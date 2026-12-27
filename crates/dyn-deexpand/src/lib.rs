@@ -226,6 +226,7 @@ pub struct DeExpander {
     fol: [Follower; 2],
     lg: [Memo; 2],
     ex: [Memo; 2],
+    far: Memo,
     key_boost: keyboost::KeyBoost,
     auto: dynamics::auto::AutoTime,
     dl: [Delay; 2],
@@ -266,6 +267,7 @@ impl Default for DeExpander {
             fol: [Follower::default(); 2],
             lg: [Memo(0, FLOOR_DB); 2],
             ex: [Memo(0, 1.0); 2],
+            far: Memo(0, 1.0),
             key_boost: keyboost::KeyBoost::default(),
             auto: dynamics::auto::AutoTime::default(),
             dl: [Delay::default(), Delay::default()],
@@ -368,7 +370,7 @@ impl DeExpander {
         let mut det_max = [f64::NEG_INFINITY; 2];
         let mut det_lin = [0.0f64; 2];
         // Follower level above which the curve is exactly 0 (1e-6 dB is far above exp and log10 error); no skip while the threshold moves.
-        let far = if self.thr.v == self.thr.t { db_to_lin(self.thr.v + 0.5 * knee.max(0.0) + 1.0e-6) } else { f64::INFINITY };
+        let far = if self.thr.v == self.thr.t { self.far.get(self.thr.v + 0.5 * knee.max(0.0) + 1.0e-6, db_to_lin) } else { f64::INFINITY };
 
         for i in 0..n {
             let thr = self.thr.step(ksm);
