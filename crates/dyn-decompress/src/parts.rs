@@ -271,6 +271,7 @@ impl TruePeak {
     /// False only when no reconstructed value of either channel's window that the new pair
     /// completes can exceed `ceiling`. The windows scanned still hold the samples that leave them:
     /// a looser bound, still valid.
+    #[allow(clippy::chunks_exact_to_as_chunks, clippy::neg_cmp_op_on_partial_ord)]
     #[inline]
     fn may_exceed(&self, x: [f32; 2], ceiling: f32) -> bool {
         const ABS: u32 = 0x7fff_ffff;
@@ -289,6 +290,7 @@ impl TruePeak {
 
     /// Stores the pair `x`; returns, per channel, the sample from `TP_DELAY` samples ago and the
     /// largest magnitude of it and, when `need`, the seven reconstructed values after it.
+    #[allow(clippy::needless_range_loop)]
     #[inline]
     pub fn push(&mut self, x: [f32; 2], need: bool) -> ([f32; 2], [f32; 2]) {
         let p = self.pos & (TP_TAPS - 1);

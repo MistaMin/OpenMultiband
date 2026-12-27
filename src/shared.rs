@@ -246,7 +246,7 @@ mod tests {
     fn sample(c: usize, i: usize, p: usize) -> f32 {
         match i {
             0 => f32::from_bits(0x7fc0_0000 | ((c as u32) << 8) | 1),
-            1 if c % 2 == 0 => -0.0,
+            1 if c.is_multiple_of(2) => -0.0,
             1 => 0.0,
             _ => (((i + p * 13) * 4 + c) as f32) * 0.125 - 2.0,
         }
