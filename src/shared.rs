@@ -136,6 +136,11 @@ impl Shared {
         self.taps.head.store(head.wrapping_add(pre[0].len()), Ordering::Release);
     }
 
+    /// Samples written to the taps so far (wraps).
+    pub fn tap_head(&self) -> usize {
+        self.taps.head.load(Ordering::Acquire)
+    }
+
     pub fn read_tap(&self, channel: usize, out: &mut [f32]) {
         let head = self.taps.head.load(Ordering::Acquire);
         let n = out.len().min(TAP_LEN);
