@@ -444,6 +444,7 @@ impl Decompressor {
         }
     }
 
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     fn run(&mut self, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>) {
         if !self.ready {
             return;

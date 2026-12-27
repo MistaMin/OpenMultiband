@@ -651,6 +651,7 @@ mod tests {
 
     /// A window that grows a lot at every phase: the queue's bits, and no push after the change
     /// walks more than WALK values.
+    #[allow(clippy::explicit_counter_loop)]
     #[test]
     fn window_growth_walks_at_most_walk() {
         let mut seed = 0x6a09_e667_f3bc_c909u64;
