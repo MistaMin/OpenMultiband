@@ -1007,8 +1007,10 @@ impl MultibandEditor {
 
     // ---- painting ----
 
-    fn paint_layer(&self, s: &mut Scene) {
+    /// Paints the static layer into `s`; returns where each part starts in it (`fast.rs` repaints only the parts that changed).
+    fn paint_layer(&self, s: &mut Scene) -> Vec<usize> {
         let t = self.t();
+        let mut marks = vec![0];
         s.fill_rect(Rect::new(0.0, 0.0, WIDTH as f32, HEIGHT as f32), t.bg, t.bg, true);
         s.text(Point::new(16.0, 27.0), "OpenMultiband", t.text, 15.0, false);
         s.text(Point::new(162.0, 27.0), "BANDS", t.dim, 8.5, false);
@@ -1060,6 +1062,7 @@ impl MultibandEditor {
         let n_bands = self.active_bands();
         let any_solo = (0..n_bands).any(|b| self.values[LAYOUT.bands[b].solo] >= 0.5);
         for b in 0..n_bands {
+            marks.push(s.cmds.len());
             let (lo, hi) = self.band_bounds(b);
             let x0 = mb_freq_x(lo);
             let x1 = mb_freq_x(hi);
@@ -1099,6 +1102,7 @@ impl MultibandEditor {
         // Draggable crossover vertical lines & frequency badges (cached; re-hashed when any xover moves).
         let mut prev_badge_right = MB_PLOT.0;
         for k in self.xovers_by_freq() {
+            marks.push(s.cmds.len());
             let f = self.values[P_XOVER_BASE + k];
             let x = mb_freq_x(f).clamp(MB_PLOT.0 + 4.0, MB_PLOT.0 + MB_PLOT.2 - 4.0);
             s.line(Point::new(x, MB_PLOT.1), Point::new(x, mb_bottom), t.text.with_alpha(0.75), 1.4);
@@ -1115,6 +1119,7 @@ impl MultibandEditor {
 
         // Band selector row + Master Limiter tab
         for b in 0..n_bands {
+            marks.push(s.cmds.len());
             let r = band_tab_rect(b, n_bands);
             let open = self.target == Target::Band(b);
             let bc = t.band(b);
@@ -1168,8 +1173,10 @@ impl MultibandEditor {
             }
         }
         // Band Link toggle
+        marks.push(s.cmds.len());
         kit::button(s, t, LINK_BUTTON, "LINK", self.band_link);
         // Master Limiter tab
+        marks.push(s.cmds.len());
         {
             let r = LIMITER_TAB;
             let open = self.target == Target::Limiter;
@@ -1183,6 +1190,7 @@ impl MultibandEditor {
         }
 
         // Section tabs (or Master Limiter heading)
+        marks.push(s.cmds.len());
         match self.target {
             Target::Band(b) => {
                 let bl = &LAYOUT.bands[b];
@@ -1206,6 +1214,7 @@ impl MultibandEditor {
         }
 
         // Main dynamics display (2D static grid; 3D terrain image blits in paint_live so cached layer stays warm).
+        marks.push(s.cmds.len());
         let sec_kind = self.active_sec_kind();
         if self.view3d {
             if self.terrain_img.img.is_none() {
@@ -1270,6 +1279,7 @@ impl MultibandEditor {
 
         // Settings chips
         for (i, (label, _)) in page(sec_kind).panels.iter().enumerate() {
+            marks.push(s.cmds.len());
             let open = self.panel == Some(i);
             let r = chip_rect(sec_kind, i);
             kit::button(s, t, r, label, open);
@@ -1280,10 +1290,12 @@ impl MultibandEditor {
 
         let non_panel = self.cells.len() - self.panel_cells;
         for (cell, c) in self.cells[..non_panel].iter().zip(self.controls.iter()) {
+            marks.push(s.cmds.len());
             kit::paint_static(s, t, cell);
             let focused = self.keys_active && self.controls.focused().is_some_and(|f| self.controls.get(f).is_some_and(|fc| fc.param == cell.param));
             kit::paint_value(s, t, cell, c, c.value(), focused);
         }
+        marks
     }
 
     fn paint_live(&self, s: &mut Scene, scale: f32) {
@@ -1659,12 +1671,23 @@ impl Editor for MultibandEditor {
         let (s, w, fh) = fast::frame_size(scale);
         let rebuild = !self.fast.layer_ready(h, s, w, fh);
         let mut layer = Scene::new();
+        let mut marks = Vec::new();
         if rebuild {
-            self.paint_layer(&mut layer);
+            marks = self.paint_layer(&mut layer);
         }
         let mut live = Scene::new();
         self.paint_live(&mut live, s);
-        let painted = if rebuild { Some(self.canvas.frame(scale, |dl| dl.append(layer)).pixels) } else { None };
+        // The shape of the layer (theme, page, panel, bands, 3D view, scale, size): a change of shape paints it whole.
+        let mut shape = 0xcbf2_9ce4_8422_2325u64;
+        for v in [target_key, self.sec_tab as u64, self.theme as u64, self.view3d as u64, self.panel.map_or(0, |p| p as u64 + 1), n_bands as u64] {
+            shape = (shape ^ v).wrapping_mul(0x0100_0000_01b3);
+        }
+        // Other changes repaint only the parts of the layer they change; the 3D view always paints it whole.
+        let patched = rebuild && !self.view3d && self.fast.layer_patch(shape, h, s, w, fh, &layer, &marks);
+        let painted = if rebuild && !patched { Some(self.canvas.frame(scale, |dl| dl.append(layer.clone())).pixels) } else { None };
+        if rebuild {
+            self.fast.keep_layer(shape, s, w, fh, layer, marks);
+        }
         let damage = self.damage.pending();
         let frame = self.fast.frame(h, scale, painted, live, damage);
         self.damage.clear();
