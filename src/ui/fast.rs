@@ -1360,6 +1360,7 @@ fn channel(s: f32, d: u32, a: f32) -> u32 {
 mod tests {
     use super::*;
     use openplugin::dri::goodlookindri::color::Color as C;
+    use goodlookindri_shell::text;
     use openplugin::dri::SceneCanvas;
 
     /// The scales the pictures are checked at: the usual ones, and the fractional ones Windows and Linux reach.
@@ -1411,6 +1412,25 @@ mod tests {
                 s.fill_rect(r, C(0x802e_8bff), C(0x802e_8bff), true);
             }
         }
+        // Runs of one colour: edges just inside and outside the pixel grid, almost and wholly see-through colours,
+        // a gradient that starts in the run's colour, and a font change that the text after the run needs.
+        let run = |s: &mut Scene, y: f32, c: C| {
+            for i in 0..20 {
+                let f = i as f32;
+                s.fill_rect(Rect::new(400.0 + 12.05 * f, y, 6.0 + 0.07 * f, 8.0), c, c, true);
+            }
+        };
+        for (k, c) in [0xffff_ffff, 0x01ff_ffff, 0x02ff_ffff, 0x00ff_ffff].into_iter().enumerate() {
+            run(&mut s, 120.0 + 10.0 * k as f32, C(c));
+        }
+        let white = C(0xffff_ffff);
+        s.fill_rect(Rect::new(400.0, 170.0, 20.0, 8.0), white, white, true);
+        s.fill_rect(Rect::new(430.0, 170.0, 20.0, 8.0), white, C(0xff00_0000), true);
+        s.fill_rect(Rect::new(460.0, 170.0, 20.0, 8.0), white, white, true);
+        s.font(text::register(text::bundled::JETBRAINS_MONO_REGULAR).unwrap());
+        s.fill_rect(Rect::new(490.0, 170.0, 20.0, 8.0), white, white, true);
+        s.text(Point::new(400.0, 200.0), "FONT", white, 14.0, false);
+        s.font(FontId::DEFAULT);
         s.text(Point::new(40.0, 230.0), format!("STEP {step}"), C(0xffff_ffff), 14.0, false);
         s
     }
