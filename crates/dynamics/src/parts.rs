@@ -35,15 +35,17 @@ impl Delay {
     }
 
     /// Stores `x` and returns the sample from `d` samples ago (`d = 0` returns `x`).
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, x: f32, d: usize) -> f32 {
         if self.buf.is_empty() {
             return x;
         }
         let m = self.mask;
-        self.buf[self.pos & m] = x;
-        let r = self.buf[(self.pos + m + 1 - (d & m)) & m];
-        self.pos = (self.pos + 1) & m;
+        let pos = self.pos & m;
+        let buf = &mut self.buf[..=m];
+        buf[pos] = x;
+        let r = buf[(pos + m + 1 - (d & m)) & m];
+        self.pos = (pos + 1) & m;
         r
     }
 }
@@ -54,11 +56,11 @@ impl Delay {
 #[derive(Default)]
 pub struct SlideMax {
     val: Vec<f64>,
-    idx: Vec<u64>,
+    idx: Vec<u32>,
     mask: usize,
     head: usize,
     tail: usize,
-    n: u64,
+    n: u32,
 }
 
 impl SlideMax {
@@ -79,10 +81,43 @@ impl SlideMax {
     #[inline]
     pub fn push(&mut self, v: f64, window: usize) -> f64 {
         if self.val.is_empty() || window <= 1 {
+            return self.push_slow(v, window);
+        }
+        let m = self.mask;
+        let window = window.min(m - 1) as u32;
+        let val = &mut self.val[..=m];
+        let idx = &mut self.idx[..=m];
+        let n = self.n;
+        let (mut head, mut tail) = (self.head & m, self.tail & m);
+        while tail != head {
+            let b = tail.wrapping_sub(1) & m;
+            if val[b] <= v {
+                tail = b;
+            } else {
+                break;
+            }
+        }
+        val[tail] = v;
+        idx[tail] = n;
+        tail = (tail + 1) & m;
+        while n.wrapping_sub(idx[head]) >= window {
+            head = (head + 1) & m;
+        }
+        self.head = head;
+        self.tail = tail;
+        self.n = n.wrapping_add(1);
+        val[head]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, v: f64, window: usize) -> f64 {
+        if self.val.is_empty() || window <= 1 {
             return v;
         }
         let m = self.mask;
         let window = window.clamp(1, m.saturating_sub(1).max(1)) as u64;
+        let n = self.n as u64;
         while self.tail != self.head {
             let b = (self.tail + m) & m;
             if self.val[b] <= v {
@@ -92,21 +127,18 @@ impl SlideMax {
             }
         }
         self.val[self.tail] = v;
-        self.idx[self.tail] = self.n;
+        self.idx[self.tail] = n as u32;
         self.tail = (self.tail + 1) & m;
-        while self.head != self.tail && self.idx[self.head] + window <= self.n {
+        while self.head != self.tail && (self.idx[self.head] as u64) + window <= n {
             self.head = (self.head + 1) & m;
         }
-        self.n += 1;
+        self.n = (n + 1) as u32;
         if self.head == self.tail {
             self.head = (self.tail + m) & m;
         }
         self.val[self.head]
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-
 
 // ---------------------------------------------------------------------------------------------
 
@@ -196,29 +228,38 @@ impl BoxAvg {
         self.len = 0;
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, v: f64, len: usize) -> f64 {
-        if self.buf.is_empty() || len <= 1 {
-            if !self.buf.is_empty() {
-                self.buf[self.pos] = v;
-                self.pos = (self.pos + 1) & self.mask;
-                self.len = 0;
-            }
+        if self.buf.is_empty() {
             return v;
         }
         let m = self.mask;
+        let pos = self.pos & m;
+        let buf = &mut self.buf[..=m];
+        if len <= 1 {
+            buf[pos] = v;
+            self.pos = (pos + 1) & m;
+            self.len = 0;
+            return v;
+        }
         let len = len.min(m);
-        self.buf[self.pos] = v;
-        self.turn += 1;
-        if len != self.len || self.turn > m {
+        buf[pos] = v;
+        let turn = self.turn + 1;
+        let sum = if len != self.len || turn > m {
             self.len = len;
             self.turn = 0;
-            self.sum = (0..len).map(|k| self.buf[(self.pos + m + 1 - k) & m]).sum();
+            let mut s = -0.0; // f64::sum's identity, so all -0.0 keeps its sign
+            for k in 0..len {
+                s += buf[(pos + m + 1 - k) & m];
+            }
+            s
         } else {
-            self.sum += v - self.buf[(self.pos + m + 1 - len) & m];
-        }
-        self.pos = (self.pos + 1) & m;
-        self.sum / len as f64
+            self.turn = turn;
+            self.sum + (v - buf[(pos + m + 1 - len) & m])
+        };
+        self.sum = sum;
+        self.pos = (pos + 1) & m;
+        sum / len as f64
     }
 }
 
