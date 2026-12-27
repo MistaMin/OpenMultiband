@@ -1490,7 +1490,7 @@ impl Editor for MultibandEditor {
         self.shared = state.and_then(|s| s.downcast::<Shared>().ok());
         self.key_on = self.shared.as_ref().is_some_and(|sh| sh.key_present());
         self.tick_key = None;
-        self.damage.add_all();
+        self.scale_changed = true; // drawn at the next tick: a frame here would move the shared device scale once more
     }
 
     fn param_changed(&mut self, index: usize, plain: f32) {

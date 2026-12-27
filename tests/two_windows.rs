@@ -53,6 +53,11 @@ fn a_resting_window_follows_the_device_scale_another_window_sets() {
         let other = a.render(1.0).pixels.to_vec();
         assert!(own != other, "3D {in_3d}: this picture must show the grid, or the test is blind");
 
+        // Bound again, the window draws at its next tick and not before.
+        a.bind(p.editor_state());
+        assert!(a.damage().is_some_and(|d| d.is_empty()), "3D {in_3d}: a bind alone must not ask for a frame");
+        assert!(turn(&mut *a, 0.0, 1.0), "3D {in_3d}: the tick after a bind must draw");
+
         // A row of the terrain, also an unchanged one, puts the window back on its own grid.
         set_device_scale(2.0);
         turn(&mut *a, 0.2, 1.0);
