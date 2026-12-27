@@ -1568,7 +1568,7 @@ impl Editor for MultibandEditor {
             self.tick_key = Some(key);
             changed |= !(same0 && same1);
         }
-        self.terrain.feed(&self.taps, sr, dt);
+        self.terrain_img.row_due |= self.terrain.feed(&self.taps, sr, dt);
 
         let (pin, pout) = sh.take_peaks();
         let fall = 24.0 * dt;
@@ -1586,6 +1586,9 @@ impl Editor for MultibandEditor {
         changed |= key_now != self.key_on;
         self.key_on = key_now;
         if !changed {
+            if self.view3d {
+                self.terrain_img.row_due = false; // the last frame is already the one this row would draw
+            }
             return;
         }
         self.damage.add_all();

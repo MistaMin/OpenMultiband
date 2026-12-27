@@ -173,6 +173,8 @@ pub struct TerrainImage {
     made_for: Option<(u64, u32, u64)>,
     static_for: Option<(u32, u64)>,
     static_px: Vec<u32>,
+    /// A row came since the last picture, also one that was skipped as unchanged.
+    pub row_due: bool,
     scene: Option<Scene>,
     fast: TerrainFast,
     px: Option<Arc<[u32]>>,
@@ -185,7 +187,7 @@ pub struct TerrainImage {
 
 impl Default for TerrainImage {
     fn default() -> Self {
-        Self { made_for: None, static_for: None, static_px: Vec::new(), scene: None, fast: TerrainFast::default(), px: None, layer_img: None, fb: None, img: None }
+        Self { made_for: None, static_for: None, static_px: Vec::new(), row_due: false, scene: None, fast: TerrainFast::default(), px: None, layer_img: None, fb: None, img: None }
     }
 }
 
@@ -391,6 +393,10 @@ impl MultibandEditor {
             xhash = xhash.wrapping_mul(31).wrapping_add(f.to_bits() as u64);
         }
         let want = (self.terrain.written, scale.to_bits(), xhash);
+        // The device scale is one global for all windows: every row sets it, or the curve fills keep another window's grid.
+        if std::mem::take(&mut self.terrain_img.row_due) {
+            openplugin::dri::goodlookindri::hardware::set_device_scale(scale);
+        }
         if self.terrain_img.made_for == Some(want) && self.terrain_img.layer_img.is_some() {
             return;
         }
