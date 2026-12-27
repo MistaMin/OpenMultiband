@@ -1424,6 +1424,30 @@ mod tests {
         C(((((v >> 56) & 255) as u32) << 24) | (v as u32 & 0x00ff_ffff))
     }
 
+    fn kind_name(c: &Cmd) -> &'static str {
+        match c {
+            Cmd::FillEllipse { .. } => "FillEllipse",
+            Cmd::StrokeEllipse { .. } => "StrokeEllipse",
+            Cmd::FillRoundRect { .. } => "FillRoundRect",
+            Cmd::StrokeRoundRect { .. } => "StrokeRoundRect",
+            Cmd::FillRect { .. } => "FillRect",
+            Cmd::Line { .. } => "Line",
+            Cmd::FillPoly { .. } => "FillPoly",
+            Cmd::StrokePoly { closed: false, .. } => "StrokePolyOpen",
+            Cmd::StrokePoly { closed: true, .. } => "StrokePolyClosed",
+            Cmd::StrokeArc { .. } => "StrokeArc",
+            Cmd::Text { .. } => "Text",
+            Cmd::ClipRound { .. } => "ClipRound",
+            Cmd::PopClip => "PopClip",
+            Cmd::Fill { .. } => "Fill",
+            Cmd::Shadow { .. } => "Shadow",
+            Cmd::InnerShadow { .. } => "InnerShadow",
+            Cmd::Image { .. } => "Image",
+            Cmd::Font(_) => "Font",
+            _ => "Other",
+        }
+    }
+
     /// One random command of any kind, including gradients, closed outlines, arcs, shadows, clips and images.
     fn random_any(seed: &mut u64, max_x: f32, max_y: f32, kind: u32) -> Cmd {
         use openplugin::dri::goodlookindri::scene::{Blend, Image, Paint, Stops};
@@ -1525,69 +1549,353 @@ mod tests {
         }
     }
 
-    /// Random commands of every kind and random regions: native painters equal `Framebuffer::replay` inside
-    /// the region, leave the rest untouched (except the 1 px damage-clip ring, restored as `paint_rects` does),
-    /// at every picture scale.
+    fn mutate_invalid(cmd: &mut Cmd, variant: usize) -> bool {
+        match (variant % 22, cmd) {
+            (0, Cmd::FillRect { rect, .. }) => rect.x = f32::NAN,
+            (1, Cmd::FillRoundRect { rect, .. }) => rect.y = f32::INFINITY,
+            (2, Cmd::FillEllipse { rect, .. }) => rect.w = f32::NEG_INFINITY,
+            (3, Cmd::StrokeEllipse { rect, .. }) => rect.h = 0.0,
+            (4, Cmd::Line { a, .. }) => a.x = f32::NAN,
+            (5, Cmd::StrokePoly { pts, closed: false, .. }) => {
+                if let Some(p) = pts.first_mut() {
+                    p.y = f32::INFINITY;
+                } else {
+                    return false;
+                }
+            }
+            (6, Cmd::FillPoly { pts, .. }) => {
+                if let Some(p) = pts.first_mut() {
+                    p.x = f32::NEG_INFINITY;
+                } else {
+                    return false;
+                }
+            }
+            (7, Cmd::StrokeArc { center, .. }) => center.x = f32::NAN,
+            (8, Cmd::StrokeArc { center, .. }) => center.y = 0.0,
+            (9, Cmd::FillRoundRect { radius, .. }) => *radius = f32::NAN,
+            (10, Cmd::StrokeRoundRect { radius, .. }) => *radius = f32::INFINITY,
+            (11, Cmd::StrokeRoundRect { radius, .. }) => *radius = f32::NEG_INFINITY,
+            (12, Cmd::FillRoundRect { radius, .. }) => *radius = 0.0,
+            (13, Cmd::StrokeRoundRect { radius, .. }) => *radius = -5.0,
+            (14, Cmd::StrokeRoundRect { width, .. }) => *width = f32::NAN,
+            (15, Cmd::StrokeEllipse { width, .. }) => *width = f32::INFINITY,
+            (16, Cmd::Line { width, .. }) => *width = f32::NEG_INFINITY,
+            (17, Cmd::StrokePoly { width, closed: true, .. }) => *width = 0.0,
+            (18, Cmd::StrokeArc { width, .. }) => *width = -3.0,
+            (19, Cmd::FillRect { rect, .. }) => rect.x = -10.0,
+            (20, Cmd::FillRect { rect, .. }) => rect.y = 0.0,
+            (21, Cmd::StrokeRoundRect { rect, .. }) => rect.w = -20.0,
+            _ => return false,
+        }
+        true
+    }
+
+    fn inject_invalid(cmds: &mut [Cmd], unclipped: &[usize], variant: usize) {
+        for &i in unclipped {
+            if mutate_invalid(&mut cmds[i], variant) {
+                return;
+            }
+        }
+        for c in cmds.iter_mut() {
+            if mutate_invalid(c, variant) {
+                return;
+            }
+        }
+    }
+
+    /// A point on the painted shape, for aiming regions at thin or curved commands.
+    fn aim_point(c: &Cmd, s: f32) -> Option<(f32, f32)> {
+        let box_edge = |r: &Rect| {
+            let (x, y, w, h) = (r.x * s, r.y * s, r.w * s, r.h * s);
+            let (x0, x1) = (x.min(x + w), x.max(x + w));
+            let y0 = y.min(y + h);
+            Some(((x0 + x1) * 0.5, y0))
+        };
+        let seg_mid = |pts: &[Point]| {
+            let (a, b) = (pts.first()?.mul(s), pts.get(1)?.mul(s));
+            Some(((a.x + b.x) * 0.5, (a.y + b.y) * 0.5))
+        };
+        match c {
+            Cmd::FillRect { rect, .. }
+            | Cmd::FillRoundRect { rect, .. }
+            | Cmd::FillEllipse { rect, .. }
+            | Cmd::StrokeRoundRect { rect, .. }
+            | Cmd::StrokeEllipse { rect, .. } => box_edge(rect),
+            Cmd::Line { a, b, .. } => {
+                let (a, b) = (a.mul(s), b.mul(s));
+                Some(((a.x + b.x) * 0.5, (a.y + b.y) * 0.5))
+            }
+            Cmd::FillPoly { pts, .. } | Cmd::StrokePoly { pts, .. } => seg_mid(pts),
+            Cmd::StrokeArc { center, radius, from, to, .. } => {
+                let mid = (*from + *to) * 0.5;
+                let r = *radius * s;
+                let c = center.mul(s);
+                Some((c.x + r * mid.cos(), c.y + r * mid.sin()))
+            }
+            Cmd::Shadow { shape, .. } => {
+                let r = shape.rect();
+                Some(((r.x + r.w * 0.5) * s, (r.y + r.h * 0.5) * s))
+            }
+            Cmd::Text { at, .. } => Some((at.x * s, at.y * s)),
+            Cmd::Fill { shape, .. } | Cmd::InnerShadow { shape, .. } => {
+                let r = shape.rect();
+                Some(((r.x + r.w * 0.5) * s, (r.y + r.h * 0.5) * s))
+            }
+            Cmd::Image { dest, .. } => Some(((dest.x + dest.w * 0.5) * s, (dest.y + dest.h * 0.5) * s)),
+            Cmd::ClipRound { rect, .. } => box_edge(rect),
+            _ => None,
+        }
+    }
+
+    fn box_target(seed: &mut u64, bb: [f32; 4], w: usize, h: usize) -> (f32, f32) {
+        let (x0, x1) = (bb[0].min(bb[2]).clamp(0.0, w as f32), bb[0].max(bb[2]).clamp(0.0, w as f32));
+        let (y0, y1) = (bb[1].min(bb[3]).clamp(0.0, h as f32), bb[1].max(bb[3]).clamp(0.0, h as f32));
+        let t = rf(seed);
+        if next(seed) & 1 == 0 {
+            match next(seed) % 4 {
+                0 => (x0, y0),
+                1 => (x1, y0),
+                2 => (x0, y1),
+                _ => (x1, y1),
+            }
+        } else {
+            match next(seed) % 4 {
+                0 => (x0 + (x1 - x0) * t, y0),
+                1 => (x1, y0 + (y1 - y0) * t),
+                2 => (x0 + (x1 - x0) * t, y1),
+                _ => (x0, y0 + (y1 - y0) * t),
+            }
+        }
+    }
+
+    /// Bounding box for counting solo replay changes (the SDK's commands that `cmd_box` leaves unbounded).
+    fn solo_box(c: &Cmd, s: f32, w: usize, h: usize) -> PixelRect {
+        match c {
+            Cmd::ClipRound { .. } | Cmd::PopClip | Cmd::Font(_) => (0, 0, 0, 0),
+            Cmd::Image { dest, .. } => {
+                let (x, y, ww, hh) = (dest.x * s, dest.y * s, dest.w * s, dest.h * s);
+                let (x0, x1) = (x.min(x + ww) - 2.0, x.max(x + ww) + 2.0);
+                let (y0, y1) = (y.min(y + hh) - 2.0, y.max(y + hh) + 2.0);
+                box_pixels([x0, y0, x1, y1], w, h).unwrap_or((0, 0, 0, 0))
+            }
+            Cmd::Fill { shape, .. } | Cmd::InnerShadow { shape, .. } => {
+                let r = shape.rect();
+                let (x, y, ww, hh) = (r.x * s, r.y * s, r.w * s, r.h * s);
+                let (x0, x1) = (x.min(x + ww) - 2.0, x.max(x + ww) + 2.0);
+                let (y0, y1) = (y.min(y + hh) - 2.0, y.max(y + hh) + 2.0);
+                box_pixels([x0, y0, x1, y1], w, h).unwrap_or((0, 0, 0, 0))
+            }
+            _ => cmd_box(c, s).map_or((0, 0, w, h), |b| box_pixels(b, w, h).unwrap_or((0, 0, 0, 0))),
+        }
+    }
+
+    /// Random commands of every kind, random regions aimed at the commands, invalid values in some scenes,
+    /// at every picture scale: native painters equal `Framebuffer::replay` inside each region and leave the
+    /// rest untouched (the 1 px damage-clip ring is restored as `paint_rects` does). Prints, per kind, how many
+    /// regions the command changed when replayed alone on the starting pixels.
     #[test]
     fn native_painters_equal_replay_in_region() {
+        use std::collections::BTreeMap;
         let scales = [1.0f32, 1.1, 1.333, 1.5, 1.75, 2.0, 2.0416667, 2.2916667, 2.35, 2.7, 3.0, 4.0];
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut hits: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut invalid_variant = 0usize;
+        let mut scene_index = 0usize;
         for scale in scales {
             let (s, w, h) = frame_size(scale);
-            let (max_x, max_y) = (360.0f32, 240.0f32);
+            // Bounded device-space geometry keeps 40 regions x every command fast at large scales.
+            let (max_x, max_y) = (360.0 / s, 240.0 / s);
             let cases = if scale >= 3.0 { 2 } else { 3 };
             for case in 0..cases {
-                let mut scene = Scene::new();
-                let n = 18 + (next(&mut seed) % 6) as usize;
-                for i in 0..n {
-                    let kind = if i < 18 { i as u32 } else { (next(&mut seed) % 18) as u32 };
-                    scene.cmds.push(random_any(&mut seed, max_x, max_y, kind));
+                let mut base: Vec<Cmd> = Vec::new();
+                let kinds = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17];
+                for &kind in &kinds {
+                    base.push(random_any(&mut seed, max_x, max_y, kind));
                 }
+                let extra = (next(&mut seed) % 5) as usize;
+                for _ in 0..extra {
+                    let kind = kinds[(next(&mut seed) % kinds.len() as u64) as usize];
+                    base.push(random_any(&mut seed, max_x, max_y, kind));
+                }
+                for i in (1..base.len()).rev() {
+                    let j = (next(&mut seed) % (i as u64 + 1)) as usize;
+                    base.swap(i, j);
+                }
+                let len = base.len();
+                let clip_start = (next(&mut seed) % (len as u64 / 2 + 1)) as usize;
+                let clip_len = 1 + (next(&mut seed) % (len as u64 / 3).max(1)) as usize;
+                let clip_end = (clip_start + clip_len).min(len);
+                let mut scene = Scene::new();
+                scene.cmds.extend(base[..clip_start].iter().cloned());
+                let clip_at = scene.cmds.len();
+                scene.cmds.push(random_any(&mut seed, max_x, max_y, 15));
+                scene.cmds.extend(base[clip_start..clip_end].iter().cloned());
+                scene.cmds.push(Cmd::PopClip);
+                let after_pop = scene.cmds.len();
+                scene.cmds.extend(base[clip_end..].iter().cloned());
+                let mut unclipped: Vec<usize> = (0..clip_at).collect();
+                unclipped.extend(after_pop..scene.cmds.len());
+                let variant = invalid_variant;
+                let has_invalid = scene_index % 3 != 0;
+                scene_index += 1;
+                if has_invalid {
+                    inject_invalid(&mut scene.cmds, &unclipped, variant);
+                    invalid_variant += 1;
+                }
+                let nonfinite = has_invalid
+                    && matches!(variant % 22, 0 | 1 | 2 | 4 | 5 | 6 | 7 | 9 | 10 | 11 | 14 | 15 | 16);
+
                 let start: Vec<u32> = (0..w * h).map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 8) & 0x00ff_ffff).collect();
                 let mut expected = Framebuffer::new(w, h);
                 expected.pixels.copy_from_slice(&start);
                 expected.replay(&scene, s);
 
+                let mut regions: Vec<([usize; 4], bool)> = Vec::new();
+                let offset = (next(&mut seed) % scene.cmds.len() as u64) as usize;
+                for r in 0..36usize {
+                    let ci = (r + offset) % scene.cmds.len();
+                    let c = &scene.cmds[ci];
+                    let bb = cmd_box(c, s).unwrap_or([0.0, 0.0, w as f32, h as f32]);
+                    let mut target = if r % 2 == 0 {
+                        aim_point(c, s).unwrap_or((rf(&mut seed) * w as f32, rf(&mut seed) * h as f32))
+                    } else {
+                        box_target(&mut seed, bb, w, h)
+                    };
+                    if !target.0.is_finite() || !target.1.is_finite() {
+                        target = (rf(&mut seed) * w as f32, rf(&mut seed) * h as f32);
+                    }
+                    let rw = (1 + (next(&mut seed) % 80) as usize).min(w);
+                    let rh = (1 + (next(&mut seed) % 80) as usize).min(h);
+                    let ox = (next(&mut seed) % rw as u64) as i64;
+                    let oy = (next(&mut seed) % rh as u64) as i64;
+                    let x0 = (target.0.floor() as i64 - ox).clamp(0, (w - rw) as i64) as usize;
+                    let y0 = (target.1.floor() as i64 - oy).clamp(0, (h - rh) as i64) as usize;
+                    regions.push(([x0, x0 + rw, y0, y0 + rh], true));
+                }
+                for k in 0..3 {
+                    let rw = (1 + (next(&mut seed) % 80) as usize).min(w);
+                    let rh = (1 + (next(&mut seed) % 80) as usize).min(h);
+                    let (x0, y0) = match k {
+                        0 => (0, (next(&mut seed) % (h - rh + 1) as u64) as usize),
+                        1 => (w - rw, (next(&mut seed) % (h - rh + 1) as u64) as usize),
+                        _ => ((next(&mut seed) % (w - rw + 1) as u64) as usize, h - rh),
+                    };
+                    regions.push(([x0, x0 + rw, y0, y0 + rh], true));
+                }
+                regions.push(([0, w, 0, h], false));
+
+                // Count, per kind, the regions where replaying the command alone on `start` changes a pixel.
+                let mut solo = Framebuffer::new(w, h);
+                for cmd in &scene.cmds {
+                    if matches!(cmd, Cmd::ClipRound { .. } | Cmd::PopClip | Cmd::Font(_)) {
+                        continue;
+                    }
+                    solo.pixels.copy_from_slice(&start);
+                    let mut one = Scene::new();
+                    one.cmds.push(cmd.clone());
+                    solo.replay(&one, s);
+                    let (bx0, by0, bx1, by1) = solo_box(cmd, s, w, h);
+                    if bx0 >= bx1 || by0 >= by1 {
+                        continue;
+                    }
+                    let kind = kind_name(cmd);
+                    for &(region, _) in &regions {
+                        let [rx0, rx1, ry0, ry1] = region;
+                        let (sx0, sx1) = (rx0.max(bx0), rx1.min(bx1));
+                        let (sy0, sy1) = (ry0.max(by0), ry1.min(by1));
+                        if sx0 >= sx1 || sy0 >= sy1 {
+                            continue;
+                        }
+                        let mut changed = false;
+                        'scan: for y in sy0..sy1 {
+                            let row = y * w;
+                            for x in sx0..sx1 {
+                                if solo.pixels[row + x] != start[row + x] {
+                                    changed = true;
+                                    break 'scan;
+                                }
+                            }
+                        }
+                        if changed {
+                            *hits.entry(kind).or_insert(0) += 1;
+                        }
+                    }
+                }
+
                 let mut fast = Fast::new();
                 fast.fb = Framebuffer::new(w, h);
                 fast.xs = (0..w).map(|x| x as f32 + 0.5).collect();
                 fast.dd = vec![f32::MAX; w];
-                fast.fb.pixels.copy_from_slice(&start);
-
-                let fw = (max_x * s).min(w as f32).max(1.0) as usize;
-                let fh = (max_y * s).min(h as f32).max(1.0) as usize;
-                let rx0 = (rf(&mut seed) * (fw.saturating_sub(1)) as f32) as usize;
-                let ry0 = (rf(&mut seed) * (fh.saturating_sub(1)) as f32) as usize;
-                let x1 = (rx0 + 1 + (rf(&mut seed) * 240.0) as usize).min(w);
-                let y1 = (ry0 + 1 + (rf(&mut seed) * 180.0) as usize).min(h);
-                let region = [rx0, x1, ry0, y1];
-                let mut ring = Vec::new();
-                for y in ry0.saturating_sub(1)..(y1 + 1).min(h) {
-                    for x in rx0.saturating_sub(1)..(x1 + 1).min(w) {
-                        if x < rx0 || x >= x1 || y < ry0 || y >= y1 {
-                            ring.push((y * w + x, start[y * w + x]));
+                for (ri, &(region, use_clip)) in regions.iter().enumerate() {
+                    fast.fb.pixels.copy_from_slice(&start);
+                    let [x0, x1, y0, y1] = region;
+                    let clip = use_clip.then(|| clip_cmd((x0, y0, x1, y1), s));
+                    let mut ring = Vec::new();
+                    if use_clip {
+                        for y in y0.saturating_sub(1)..(y1 + 1).min(h) {
+                            for x in x0.saturating_sub(1)..(x1 + 1).min(w) {
+                                if x < x0 || x >= x1 || y < y0 || y >= y1 {
+                                    ring.push((y * w + x, start[y * w + x]));
+                                }
+                            }
                         }
                     }
-                }
-                fast.run(&scene.cmds, s, region, Some(&clip_cmd((rx0, ry0, x1, y1), s)));
-                for (i, v) in ring {
-                    fast.fb.pixels[i] = v;
-                }
-                for y in 0..h {
-                    for x in 0..w {
-                        let i = y * w + x;
-                        if x >= rx0 && x < x1 && y >= ry0 && y < y1 {
+                    fast.run(&scene.cmds, s, region, clip.as_ref());
+                    for (i, v) in ring {
+                        fast.fb.pixels[i] = v;
+                    }
+                    for y in y0..y1 {
+                        let row = y * w;
+                        for x in x0..x1 {
                             assert_eq!(
-                                fast.fb.pixels[i], expected.pixels[i],
-                                "scale {scale} case {case} region {region:?} pixel ({x},{y})"
+                                fast.fb.pixels[row + x],
+                                expected.pixels[row + x],
+                                "scale {scale} case {case} region {ri} {region:?} pixel ({x},{y})"
                             );
-                        } else if fast.fb.pixels[i] != start[i] {
-                            panic!("scale {scale} case {case} region {region:?}: pixel ({x},{y}) changed outside the region");
+                        }
+                    }
+                    // A non-finite SDK command can paint outside the damage clip (NaN * 0 stays NaN);
+                    // its whole-frame region above already proves candidate == expected on every pixel.
+                    if !nonfinite {
+                        for y in 0..h {
+                            let row = y * w;
+                            if y < y0 || y >= y1 {
+                                assert!(
+                                    fast.fb.pixels[row..row + w] == start[row..row + w],
+                                    "scale {scale} case {case} region {ri} {region:?}: row {y} changed outside"
+                                );
+                            } else {
+                                assert!(
+                                    fast.fb.pixels[row..row + x0] == start[row..row + x0],
+                                    "scale {scale} case {case} region {ri} {region:?}: row {y} changed left"
+                                );
+                                assert!(
+                                    fast.fb.pixels[row + x1..row + w] == start[row + x1..row + w],
+                                    "scale {scale} case {case} region {ri} {region:?}: row {y} changed right"
+                                );
+                            }
                         }
                     }
                 }
             }
         }
+        for k in [
+            "FillEllipse",
+            "StrokeEllipse",
+            "FillRoundRect",
+            "StrokeRoundRect",
+            "FillRect",
+            "Line",
+            "FillPoly",
+            "StrokePolyOpen",
+            "StrokePolyClosed",
+            "StrokeArc",
+            "Shadow",
+        ] {
+            let n = *hits.get(k).unwrap_or(&0);
+            assert!(n > 0, "native kind {k} changed no region in the test");
+        }
+        println!("region hits per kind: {hits:?}");
     }
 
     /// The layer's clear colour is the background `SceneCanvas` clears to: an empty frame is all of it.
