@@ -154,6 +154,20 @@ fn clean(x: f32) -> f32 {
     }
 }
 
+/// The last result of a pure function of one f64: equal input bits, equal output bits.
+#[derive(Clone, Copy)]
+struct Memo(u64, f64);
+
+impl Memo {
+    #[inline(always)]
+    fn get(&mut self, x: f64, f: impl Fn(f64) -> f64) -> f64 {
+        if x.to_bits() != self.0 {
+            *self = Memo(x.to_bits(), f(x));
+        }
+        self.1
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Smooth {
     v: f64,
@@ -210,6 +224,8 @@ pub struct DeExpander {
     /// Look-ahead ramp: the held level glides up over the look-ahead and arrives on the onset.
     ramp: [BoxAvg; 2],
     fol: [Follower; 2],
+    lg: [Memo; 2],
+    ex: [Memo; 2],
     key_boost: keyboost::KeyBoost,
     auto: dynamics::auto::AutoTime,
     dl: [Delay; 2],
@@ -248,6 +264,8 @@ impl Default for DeExpander {
             smax: [SlideMax::default(), SlideMax::default()],
             ramp: [BoxAvg::default(), BoxAvg::default()],
             fol: [Follower::default(); 2],
+            lg: [Memo(0, FLOOR_DB); 2],
+            ex: [Memo(0, 1.0); 2],
             key_boost: keyboost::KeyBoost::default(),
             auto: dynamics::auto::AutoTime::default(),
             dl: [Delay::default(), Delay::default()],
@@ -348,6 +366,9 @@ impl DeExpander {
         let mut gain_now = [0.0f64; 2];
         let auto = self.on(ix::AUTO_ATTACK) || self.on(ix::AUTO_RELEASE);
         let mut det_max = [f64::NEG_INFINITY; 2];
+        let mut det_lin = [0.0f64; 2];
+        // Follower level above which the curve is exactly 0 (1e-6 dB is far above exp and log10 error); no skip while the threshold moves.
+        let far = if self.thr.v == self.thr.t { db_to_lin(self.thr.v + 0.5 * knee.max(0.0) + 1.0e-6) } else { f64::INFINITY };
 
         for i in 0..n {
             let thr = self.thr.step(ksm);
@@ -365,7 +386,7 @@ impl DeExpander {
                 _ => [x[0] as f64, x[1] as f64],
             };
 
-            let mut e = [0.0f64; 2];
+            let mut p = [0.0f64; 2];
             for c in 0..2 {
                 let k = self.key_boost.run(c, self.lp[c].run(self.hp[c].run(d[c])));
                 let lev = if rms_mode {
@@ -377,18 +398,31 @@ impl DeExpander {
                 } else {
                     k.abs()
                 };
-                det_max[c] = det_max[c].max(lin_to_db(lev));
+                // A level clearly below the block's largest so far (1e-9 relative, far above log10's error) cannot raise det_max: no log10.
+                if !(lev < det_lin[c] * (1.0 - 1.0e-9)) {
+                    det_max[c] = det_max[c].max(lin_to_db(lev));
+                    det_lin[c] = det_lin[c].max(lev);
+                }
                 let held = self.ramp[c].push(self.smax[c].push(lev, la + 1), la + 1);
-                e[c] = lin_to_db(self.fol[c].step(held, att, rel, hold));
+                p[c] = self.fol[c].step(held, att, rel, hold);
             }
-            let emax = e[0].max(e[1]);
             let mut g = [1.0f32; 2];
-            for c in 0..2 {
-                let lev = e[c] + link * (emax - e[c]);
-                let gd = curve(lev, thr, slope, knee, range, floor);
-                gain_max[c] = gain_max[c].max(gd);
-                gain_now[c] = gd;
-                g[c] = (1.0 + mix * (db_to_lin(gd) - 1.0)) as f32;
+            if p[0] >= far && p[1] >= far && p[0].is_finite() && p[1].is_finite() {
+                // Both followers are far above the threshold: lift 0 dB, so no log10 or exp.
+                for c in 0..2 {
+                    gain_max[c] = gain_max[c].max(0.0);
+                    gain_now[c] = 0.0;
+                }
+            } else {
+                let e = [self.lg[0].get(p[0], lin_to_db), self.lg[1].get(p[1], lin_to_db)];
+                let emax = e[0].max(e[1]);
+                for c in 0..2 {
+                    let lev = e[c] + link * (emax - e[c]);
+                    let gd = curve(lev, thr, slope, knee, range, floor);
+                    gain_max[c] = gain_max[c].max(gd);
+                    gain_now[c] = gd;
+                    g[c] = (1.0 + mix * (self.ex[c].get(gd, db_to_lin) - 1.0)) as f32;
+                }
             }
             left[i] = self.dl[0].push(x[0], la) * g[0];
             right[i] = self.dl[1].push(x[1], la) * g[1];
