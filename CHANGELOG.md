@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Builds against OpenPluginSDK 25de1de. The sound, the parameters and saved sessions are unchanged.
+- VST3: an offline render starts on the session's settings, where the first moments could run on the defaults, and no
+  raw input gets into a render.
+- CLAP: automating Zero Latency or Look-Ahead no longer lets raw input into a render. In an offline render the host
+  learns of the new latency only after the render, so the sound after the change stays shifted by the difference
+  (10 ms for Zero Latency, up to 8 ms for Look-Ahead) until its end.
+- VST3 on Linux: closing the editor or removing the plugin while the parameter menu is open no longer crashes REAPER,
+  and Escape no longer opens a second menu.
+- Windows and Linux: a control's hover highlight clears when the pointer leaves the editor.
+- Times below 1 ms show two decimals.
+
 ## 1.0.1 (2026-11-29)
 
 Bug-fix release; no parameters, defaults or saved-state formats changed, so 1.0.0 Beta sessions open unchanged.
