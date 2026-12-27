@@ -430,13 +430,12 @@ fn panel_fill_border(s: &mut Scene, t: &Theme, r: R, scale: f32) {
     s.fill_round(rect(r).reduced(hw, hw), (4.0 - hw).max(0.0), t.panel, t.panel, true);
 }
 
-
 /// Appends panel commands, replacing an opaque solid rounded fill followed by its opaque
-/// `StrokeRoundRect` with an outer accent fill and an inner fill. From scale 2 up the stroke's
+/// `StrokeRoundRect` with an outer accent fill and an inner fill. At whole and half scales from 2 up the stroke's
 /// partial-coverage ring lies outside the fill shape, so the two fills have the same coverage and
 /// blend as the stroke, without the stroke's distance loop over the whole box.
 fn append_panel_borders(dst: &mut Scene, src: Scene, scale: f32) {
-    let fast = scale.is_finite() && scale >= 2.0;
+    let fast = scale.is_finite() && scale >= 2.0 && (scale * 2.0).fract() == 0.0;
     let mut i = 0;
     while i < src.cmds.len() {
         if fast {
@@ -2528,4 +2527,185 @@ mod tests {
             );
         }
     }
+
+    fn border_test_rects() -> (Vec<(R, f32, f32)>, Vec<R>) {
+        let mut cells: Vec<(R, f32, f32)> = Vec::new();
+        let mut panels: Vec<R> = Vec::new();
+        let mut e = MultibandEditor::new(EditorHost::detached());
+        for sec in 0..5 {
+            if sec == 4 {
+                e.target = Target::Limiter;
+            } else {
+                e.target = Target::Band(0);
+                e.sec_tab = sec;
+            }
+            for p in panel_states(sec) {
+                e.panel = p;
+                e.build();
+                for c in &e.cells {
+                    let mut add = |r: R, rad: f32, w: f32| {
+                        if !cells.iter().any(|&(x, a, b)| x == r && a == rad && b == w) {
+                            cells.push((r, rad, w));
+                        }
+                    };
+                    match c.kind {
+                        Kind::Value => add(c.rect, 5.0, 1.0),
+                        Kind::Segmented | Kind::Dropdown => add(c.rect, 6.0, 1.0),
+                        Kind::Pill => {
+                            add(c.rect, c.rect.3 * 0.5, 1.0);
+                            add(c.rect, c.rect.3 * 0.5, 1.5);
+                        }
+                        Kind::Knob(size) => add(kit::knob_value_box(c, size), 5.0, 1.0),
+                        _ => {}
+                    }
+                }
+                if let Some(p) = p {
+                    let r = panel_rect(sec, p);
+                    if !panels.contains(&r) {
+                        panels.push(r);
+                    }
+                }
+            }
+        }
+        (cells, panels)
+    }
+
+    /// Both fast border forms against the original fill + stroke commands through the SDK canvas:
+    /// every cell and panel rectangle, colour pair, theme and scale, pixel for pixel.
+    #[test]
+    fn borders_match_fill_plus_stroke() {
+        use goodlookindri_shell::raster::Framebuffer;
+        const SCALES: [f32; 13] = [1.0, 1.5, 2.0, 2.0104167, 2.0416667, 2.25, 2.2916667, 2.35, 2.5, 2.7, 3.0, 3.3, 4.0];
+        let (cell_borders, panel_borders) = border_test_rects();
+        fn pairs(t: &Theme) -> Vec<(Color, Color)> {
+            vec![
+                (t.inset, t.border),
+                (t.inset, t.accent),
+                (t.panel, t.border),
+                (t.panel, t.accent),
+                (t.accent, t.accent),
+                (t.plot_bg, t.border),
+            ]
+        }
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|k| {
+                    let cell_borders = &cell_borders;
+                    let panel_borders = &panel_borders;
+                    scope.spawn(move || {
+                        let mut out = Vec::new();
+                        for (si, &scale) in SCALES.iter().enumerate() {
+                            if si % 4 != k {
+                                continue;
+                            }
+                            let w = (WIDTH as f32 * scale).ceil() as usize;
+                            let h = (HEIGHT as f32 * scale).ceil() as usize;
+                            let (mut fa, mut fb) = (Framebuffer::new(w, h), Framebuffer::new(w, h));
+                            let (mut cases, mut bad_n, mut bad) = (0usize, 0usize, Vec::new());
+                            let bbox = |r: R, width: f32| {
+                                let pad = (width * scale).max(1.0) * 0.5 + 2.0;
+                                let x0 = ((r.0 * scale - pad).floor().max(0.0) as usize).min(w);
+                                let y0 = ((r.1 * scale - pad).floor().max(0.0) as usize).min(h);
+                                let x1 = (((r.0 + r.2) * scale + pad).ceil().max(0.0) as usize).min(w);
+                                let y1 = (((r.1 + r.3) * scale + pad).ceil().max(0.0) as usize).min(h);
+                                (x0, y0, x1, y1)
+                            };
+                            for th in ThemeId::ALL {
+                                let t = theme(th);
+                                let pairs = pairs(t);
+                                for &(r, rad, width) in cell_borders.iter() {
+                                    let (x0, y0, x1, y1) = bbox(r, width);
+                                    for &(fill, border) in &pairs {
+                                        let mut old = Scene::new();
+                                        old.fill_round(rect(r), rad, fill, fill, true);
+                                        old.stroke_round(rect(r), rad, border, width);
+                                        let mut new = Scene::new();
+                                        append_panel_borders(&mut new, old.clone(), scale);
+                                        let bg = t.panel.0 & 0x00ff_ffff;
+                                        for y in y0..y1 {
+                                            let row = y * w;
+                                            for x in x0..x1 {
+                                                fa.pixels[row + x] = bg;
+                                                fb.pixels[row + x] = bg;
+                                            }
+                                        }
+                                        fa.replay(&old, scale);
+                                        fb.replay(&new, scale);
+                                        cases += 1;
+                                        let mut diff = None;
+                                        'px: for y in y0..y1 {
+                                            for x in x0..x1 {
+                                                let (a, b) = (fa.pixels[y * w + x], fb.pixels[y * w + x]);
+                                                if a != b {
+                                                    diff = Some((x, y, a, b));
+                                                    break 'px;
+                                                }
+                                            }
+                                        }
+                                        if let Some((x, y, a, b)) = diff {
+                                            bad_n += 1;
+                                            if bad.len() < 8 {
+                                                bad.push(format!("scale {scale} {} cell rect {r:?} radius {rad} width {width} fill {:08x} border {:08x}: pixel {x},{y} {a:06x} -> {b:06x}", th.name(), fill.0, border.0));
+                                            }
+                                        }
+                                    }
+                                }
+                                for &r in panel_borders.iter() {
+                                    let (x0, y0, x1, y1) = bbox(r, 1.0);
+                                    let mut old = Scene::new();
+                                    old.fill_rect(rect(r), t.panel, t.panel, true);
+                                    old.stroke_round(rect(r), 4.0, t.accent, 1.0);
+                                    let mut new = Scene::new();
+                                    panel_fill_border(&mut new, t, r, scale);
+                                    for y in y0..y1 {
+                                        let row = y * w;
+                                        for x in x0..x1 {
+                                            let px = ((x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca6b)) & 0x00ff_ffff;
+                                            fa.pixels[row + x] = px;
+                                            fb.pixels[row + x] = px;
+                                        }
+                                    }
+                                    fa.replay(&old, scale);
+                                    fb.replay(&new, scale);
+                                    cases += 1;
+                                    let mut diff = None;
+                                    'px: for y in y0..y1 {
+                                        for x in x0..x1 {
+                                            let (a, b) = (fa.pixels[y * w + x], fb.pixels[y * w + x]);
+                                            if a != b {
+                                                diff = Some((x, y, a, b));
+                                                break 'px;
+                                            }
+                                        }
+                                    }
+                                    if let Some((x, y, a, b)) = diff {
+                                        bad_n += 1;
+                                        if bad.len() < 8 {
+                                            bad.push(format!("scale {scale} {} panel rect {r:?}: pixel {x},{y} {a:06x} -> {b:06x}", th.name()));
+                                        }
+                                    }
+                                }
+                            }
+                            out.push((si, cases, bad_n, bad));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        let mut results = results;
+        results.sort_by_key(|x| x.0);
+        let (mut total, mut bad_n) = (0usize, 0usize);
+        let mut bad = Vec::new();
+        for (si, cases, n, b) in results {
+            println!("borders scale {}: {cases} cases, {n} differ", SCALES[si]);
+            total += cases;
+            bad_n += n;
+            bad.extend(b);
+        }
+        assert!(bad_n == 0, "{bad_n} of {total} border cases differ:\n{}", bad.join("\n"));
+    }
+
+
 }
