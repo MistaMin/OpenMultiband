@@ -178,7 +178,7 @@ impl Fast {
             }
             let mut cmds: Vec<Cmd> = Vec::new();
             for (c, b) in scene.cmds.iter().zip(&boxes) {
-                if b.map_or(true, |b| hits(b, (x0, y0, x1, y1))) {
+                if b.is_none_or(|b| hits(b, (x0, y0, x1, y1))) {
                     cmds.push(c.clone());
                 }
             }
@@ -464,6 +464,7 @@ impl Fast {
         self.fill_px(rect, radius, col, alpha, word, s, region);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_px(
         &mut self,
         rect: Rect,
@@ -794,9 +795,12 @@ fn cmd_box(c: &Cmd, s: f32) -> Option<[f32; 4]> {
         Cmd::StrokePoly { pts, width, .. } => poly(pts, reach(*width)),
         Cmd::StrokeArc { center, radius, width, .. } => {
             let d = radius * s + reach(*width);
-            finite(&[center.x, center.y, d]).then(|| {
-                [center.x * s - d, center.y * s - d, center.x * s + d, center.y * s + d]
-            })
+            finite(&[center.x, center.y, d]).then_some([
+                center.x * s - d,
+                center.y * s - d,
+                center.x * s + d,
+                center.y * s + d,
+            ])
         }
         Cmd::Shadow { shape, sigma, .. } => {
             let r = shape.rect();
