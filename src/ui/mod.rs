@@ -25,7 +25,8 @@ use openplugin::core::editor::{
     AccessAction, AccessNode, AccessRange, AccessRole, DamageRect, DamageTracker, Key, Modifiers, ParamMenu, ParamMenuAction, SizeRange, TextEdit, Tooltip,
 };
 use openplugin::core::{Editor, EditorHost, EditorState, Frame};
-use openplugin::dri::goodlookindri::scene::{Point, Rect, Scene};
+use openplugin::dri::goodlookindri::color::Color;
+use openplugin::dri::goodlookindri::scene::{Cmd, Point, Rect, Scene};
 use openplugin::dri::{ControlSet, SceneCanvas};
 
 use crate::crossover::{FREQ_MAX, FREQ_MIN};
@@ -375,6 +376,102 @@ fn limiter_dot() -> (f32, f32) {
 fn limiter_dot_hit() -> R {
     let (x, y) = limiter_dot();
     (x - 10.0, y - 10.0, 20.0, 20.0)
+}
+
+/// The hidden area under an open settings panel: a curve piece entirely inside it is covered by
+/// the opaque panel fill, so it can be skipped without changing a pixel.
+fn inside_panel(pts: &[Point], r: R) -> bool {
+    let mut x0 = f32::MAX;
+    let mut y0 = f32::MAX;
+    let mut x1 = f32::MIN;
+    let mut y1 = f32::MIN;
+    for p in pts {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    // 5 points cover the widest stroke (2 pt) plus its anti-aliasing at the smallest scale (0.25).
+    x0 - 5.0 >= r.0 && y0 - 5.0 >= r.1 && x1 + 5.0 <= r.0 + r.2 && y1 + 5.0 <= r.1 + r.3
+}
+
+/// `kit::curve` with pieces hidden under `hole` left out; piece boundaries are unchanged.
+fn curve_hole(s: &mut Scene, points: Vec<Point>, c: Color, width: f32, hole: Option<R>) {
+    if points.len() < 2 {
+        return;
+    }
+    for start in (0..points.len() - 1).step_by(8) {
+        let piece = &points[start..=(start + 8).min(points.len() - 1)];
+        if hole.is_some_and(|r| inside_panel(piece, r)) {
+            continue;
+        }
+        s.stroke_poly(piece.to_vec(), c, width, false);
+    }
+}
+
+/// An opaque panel and its rounded border over an opaque sharp rectangle at whole or half-device-pixel
+/// edges: four small corner fills, an outer accent fill and an inner panel fill reproduce the sharp
+/// fill and the stroke's coverage and blend exactly, without the stroke's full-box distance loop.
+fn panel_fill_border(s: &mut Scene, t: &Theme, r: R, scale: f32) {
+    let exact = scale.is_finite()
+        && (scale * 2.0).fract() == 0.0
+        && (t.panel.0 >> 24) == 255
+        && (t.accent.0 >> 24) == 255;
+    if !exact {
+        s.fill_rect(rect(r), t.panel, t.panel, true);
+        s.stroke_round(rect(r), 4.0, t.accent, 1.0);
+        return;
+    }
+    for (x, y) in [(r.0, r.1), (r.0 + r.2 - 4.0, r.1), (r.0, r.1 + r.3 - 4.0), (r.0 + r.2 - 4.0, r.1 + r.3 - 4.0)] {
+        s.fill_rect(Rect::new(x, y, 4.0, 4.0), t.panel, t.panel, true);
+    }
+    let hw = ((scale * 1.0).max(1.0) * 0.5) / scale;
+    s.fill_round(rect(r).expanded(hw), 4.0 + hw, t.accent, t.accent, true);
+    s.fill_round(rect(r).reduced(hw, hw), (4.0 - hw).max(0.0), t.panel, t.panel, true);
+}
+
+
+/// Appends panel commands, replacing an opaque solid rounded fill followed by its opaque
+/// `StrokeRoundRect` with an outer accent fill and an inner fill. From scale 2 up the stroke's
+/// partial-coverage ring lies outside the fill shape, so the two fills have the same coverage and
+/// blend as the stroke, without the stroke's distance loop over the whole box.
+fn append_panel_borders(dst: &mut Scene, src: Scene, scale: f32) {
+    let fast = scale.is_finite() && scale >= 2.0;
+    let mut i = 0;
+    while i < src.cmds.len() {
+        if fast {
+            if let Cmd::StrokeRoundRect { rect, radius, color, width } = &src.cmds[i] {
+                if (color.0 >> 24) == 255
+                    && width.is_finite()
+                    && *width > 0.0
+                    && rect.x.is_finite()
+                    && rect.y.is_finite()
+                    && rect.w.is_finite()
+                    && rect.h.is_finite()
+                    && radius.is_finite()
+                {
+                    if let Some(Cmd::FillRoundRect { rect: fr, radius: frad, top, bottom, .. }) = i.checked_sub(1).map(|j| &src.cmds[j]) {
+                        let hw_dev = (*width * scale).max(1.0) * 0.5;
+                        if fr == rect
+                            && frad == radius
+                            && top == bottom
+                            && (top.0 >> 24) == 255
+                            && hw_dev >= 1.0
+                        {
+                            let fill = *top;
+                            let hw = hw_dev / scale;
+                            dst.fill_round(rect.expanded(hw), *radius + hw, *color, *color, true);
+                            dst.fill_round(rect.reduced(hw, hw), (*radius - hw).max(0.0), fill, fill, true);
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        dst.cmds.push(src.cmds[i].clone());
+        i += 1;
+    }
 }
 
 fn chips_start_x(sec: usize) -> f32 {
@@ -1187,7 +1284,7 @@ impl MultibandEditor {
         }
     }
 
-    fn paint_live(&self, s: &mut Scene) {
+    fn paint_live(&self, s: &mut Scene, scale: f32) {
         let t = self.t();
         let n_bands = self.active_bands();
         let any_solo = (0..n_bands).any(|b| self.values[LAYOUT.bands[b].solo] >= 0.5);
@@ -1275,6 +1372,7 @@ impl MultibandEditor {
             let ink = if on { active_col } else { t.dim };
             let bottom = DISPLAY.1 + DISPLAY.3;
             let gr_col = if lifts(sec_kind) { t.ok } else { t.over };
+            let hole = self.panel.map(|p| panel_rect(sec_kind, p));
             let x_at = |k: usize| DISPLAY.0 + DISPLAY.2 * k as f32 / (TRACE_LEN - 1) as f32;
             let input: Vec<Point> = level.iter().enumerate().map(|(k, l)| Point::new(x_at(k), level_y(*l))).collect();
             let output: Vec<Point> = level.iter().zip(trace).enumerate().map(|(k, (l, g))| Point::new(x_at(k), level_y(l + g))).collect();
@@ -1288,26 +1386,29 @@ impl MultibandEditor {
                 kit::area(s, &band[first..], DISPLAY.1, gr_col.with_alpha(0.25));
             }
             let faint = 0.28;
-            kit::curve(s, input[..=first].to_vec(), t.in_line.with_alpha(faint), 1.0);
-            kit::curve(s, output[..=first].to_vec(), t.out_line.with_alpha(faint), 1.0);
-            kit::curve(s, band[..=first].to_vec(), gr_col.with_alpha(faint), 1.0);
-            kit::curve(s, input[first..].to_vec(), t.in_line, 1.0);
-            kit::curve(s, output[first..].to_vec(), if on { t.out_line } else { t.dim }, 1.5);
-            kit::curve(s, band[first..].to_vec(), gr_col, 1.2);
+            curve_hole(s, input[..=first].to_vec(), t.in_line.with_alpha(faint), 1.0, hole);
+            curve_hole(s, output[..=first].to_vec(), t.out_line.with_alpha(faint), 1.0, hole);
+            curve_hole(s, band[..=first].to_vec(), gr_col.with_alpha(faint), 1.0, hole);
+            curve_hole(s, input[first..].to_vec(), t.in_line, 1.0, hole);
+            curve_hole(s, output[first..].to_vec(), if on { t.out_line } else { t.dim }, 1.5, hole);
+            curve_hole(s, band[first..].to_vec(), gr_col, 1.2, hole);
             let pts: Vec<Point> = (0..=48)
                 .map(|k| {
                     let l = LO + (HI - LO) * k as f32 / 48.0;
                     Point::new(curve_x(l), level_y(curve_out(sec_kind, l as f64, &v) as f32))
                 })
                 .collect();
-            kit::curve(s, pts, ink, 2.0);
+            curve_hole(s, pts, ink, 2.0, hole);
             if live.active {
                 let l = live.level[0].max(live.level[1]);
                 if l > LO {
                     let g = if live.gain[0].abs() >= live.gain[1].abs() { live.gain[0] } else { live.gain[1] };
                     let p = Point::new(curve_x(l), level_y(l + g));
-                    s.fill_ellipse_solid(Scene::ellipse_at(p, 5.0), t.text);
-                    s.stroke_ellipse(Scene::ellipse_at(p, 5.0), t.panel, 1.5);
+                    let hidden = hole.is_some_and(|r| p.x - 10.0 >= r.0 && p.x + 10.0 <= r.0 + r.2 && p.y - 10.0 >= r.1 && p.y + 10.0 <= r.1 + r.3);
+                    if !hidden {
+                        s.fill_ellipse_solid(Scene::ellipse_at(p, 5.0), t.text);
+                        s.stroke_ellipse(Scene::ellipse_at(p, 5.0), t.panel, 1.5);
+                    }
                 }
             }
         }
@@ -1331,15 +1432,16 @@ impl MultibandEditor {
         // 5. Open settings panel over DISPLAY (fast fill_rect body so 2x DRI stays well under 33 ms).
         if let Some(p) = self.panel {
             let r = panel_rect(sec_kind, p);
-            s.fill_rect(rect(r), t.panel, t.panel, true);
-            s.stroke_round(rect(r), 4.0, t.accent, 1.0);
-            s.text(Point::new(r.0 + 16.0, r.1 + 17.0), page(sec_kind).panels[p].0, t.text, 9.5, false);
+            panel_fill_border(s, t, r, scale);
+            let mut ps = Scene::new();
+            ps.text(Point::new(r.0 + 16.0, r.1 + 17.0), page(sec_kind).panels[p].0, t.text, 9.5, false);
             for c in &self.cells[self.cells.len() - self.panel_cells..] {
                 if matches!(c.kind, Kind::Segmented) {
-                    s.text(Point::new(c.rect.0 - 76.0, c.rect.1 + c.rect.3 * 0.5), &c.label, t.dim, 9.0, false);
+                    ps.text(Point::new(c.rect.0 - 76.0, c.rect.1 + c.rect.3 * 0.5), &c.label, t.dim, 9.0, false);
                 }
-                kit::paint_static(s, t, c);
+                kit::paint_static(&mut ps, t, c);
             }
+            append_panel_borders(s, ps, scale);
         }
 
         // 6. IN / OUT peak meters.
@@ -1357,10 +1459,12 @@ impl MultibandEditor {
 
         // 7. Control values for the open panel only (non-panel controls live in the cached layer).
         let non_panel = self.cells.len() - self.panel_cells;
+        let mut pv = Scene::new();
         for (cell, c) in self.cells[non_panel..].iter().zip(self.controls.iter().skip(non_panel)) {
             let focused = self.keys_active && self.controls.focused().is_some_and(|f| self.controls.get(f).is_some_and(|fc| fc.param == cell.param));
-            kit::paint_value(s, t, cell, c, c.value(), focused);
+            kit::paint_value(&mut pv, t, cell, c, c.value(), focused);
         }
+        append_panel_borders(s, pv, scale);
     }
 }
 
@@ -1553,7 +1657,7 @@ impl Editor for MultibandEditor {
             self.paint_layer(&mut layer);
         }
         let mut live = Scene::new();
-        self.paint_live(&mut live);
+        self.paint_live(&mut live, s);
         let painted = if rebuild { Some(self.canvas.frame(scale, |dl| dl.append(layer)).pixels) } else { None };
         let damage = self.damage.pending();
         let frame = self.fast.frame(h, scale, painted, live, damage);
@@ -2087,7 +2191,7 @@ mod tests {
                             }
                             let mut s = Scene::new();
                             e.paint_layer(&mut s);
-                            e.paint_live(&mut s);
+                            e.paint_live(&mut s, 1.0);
                             let key = format!("bc={band_count}/sec={sec}/p={p:?}/3d={v3}");
                             let mut clips: Vec<(f32, f32, f32, f32)> = vec![];
                             let mut texts: Vec<(f32, f32, f32, f32, String, f32)> = vec![];
