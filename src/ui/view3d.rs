@@ -169,6 +169,7 @@ impl Terrain {
     }
 }
 
+#[derive(Default)]
 pub struct TerrainImage {
     made_for: Option<(u64, u32, u64)>,
     static_for: Option<(u32, u64)>,
@@ -183,12 +184,6 @@ pub struct TerrainImage {
     /// None while the picture sits in the canvas's cached static layer; Some while it must be
     /// drawn over that layer in the live scene (the canvas layer was built for an older picture).
     pub img: Option<Arc<openplugin::dri::goodlookindri::scene::Image>>,
-}
-
-impl Default for TerrainImage {
-    fn default() -> Self {
-        Self { made_for: None, static_for: None, static_px: Vec::new(), row_due: false, scene: None, fast: TerrainFast::default(), px: None, layer_img: None, fb: None, img: None }
-    }
 }
 
 /// Exact replay of the terrain's opaque solid rectangles and strokes, straight into the

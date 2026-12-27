@@ -360,6 +360,7 @@ impl Fast {
         self.fill_px(rect, radius, col, alpha, word, s, region);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_px(
         &mut self,
         rect: Rect,
