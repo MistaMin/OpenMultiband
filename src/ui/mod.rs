@@ -1098,7 +1098,7 @@ impl MultibandEditor {
                 let rx = x0 + 5.0;
                 let ry = mb_bottom - 16.0;
                 s.fill_round(Rect::new(rx, ry, tw + 8.0, 12.0), 3.0, t.plot_bg.with_alpha(0.85), t.plot_bg.with_alpha(0.85), true);
-                s.text(Point::new(rx + 4.0, ry + 6.0), tag, bc, 8.0, false);
+                s.text(Point::new(rx + 4.0, ry + 6.0), tag, t.band_tag(b), 8.0, false);
             }
         }
         // Draggable crossover vertical lines & frequency badges (cached; re-hashed when any xover moves).
@@ -1269,12 +1269,6 @@ impl MultibandEditor {
             let sq = DISPLAY.0 + DISPLAY.3;
             if (LO..=HI).contains(&thr) {
                 kit::dashed(s, &[Point::new(sq, level_y(thr)), Point::new(DISPLAY.0 + DISPLAY.2, level_y(thr))], 4.0, 4.0, t.dim, 1.0);
-                if self.panel.is_none() {
-                    let tag = format!("THR {thr:.0} dB");
-                    let (w, right, y) = (goodlookindri_shell::text::width(&tag, 8.0), DISPLAY.0 + DISPLAY.2 - 6.0, (level_y(thr) - 9.0).max(DISPLAY.1 + 8.0));
-                    s.fill_round(Rect::new(right - w - 5.0, y - 6.5, w + 10.0, 13.0), 3.0, t.plot_bg, t.plot_bg, true);
-                    kit::text_right(s, right, y, &tag, t.text, 8.0);
-                }
                 kit::dashed(s, &[Point::new(curve_x(thr), DISPLAY.1 + 20.0), Point::new(curve_x(thr), bottom)], 2.0, 3.0, t.dim, 1.0);
             }
         }
@@ -1426,6 +1420,14 @@ impl MultibandEditor {
                         s.stroke_ellipse(Scene::ellipse_at(p, 5.0), t.panel, 1.5);
                     }
                 }
+            }
+            // The threshold tag is drawn last, after the traces, so no trace covers it.
+            let thr = threshold(sec_kind, &v);
+            if (LO..=HI).contains(&thr) && self.panel.is_none() {
+                let tag = format!("THR {thr:.0} dB");
+                let (w, right, y) = (goodlookindri_shell::text::width(&tag, 8.0), DISPLAY.0 + DISPLAY.2 - 6.0, (level_y(thr) - 9.0).max(DISPLAY.1 + 8.0));
+                s.fill_round(Rect::new(right - w - 5.0, y - 6.5, w + 10.0, 13.0), 3.0, t.plot_bg, t.plot_bg, true);
+                kit::text_right(s, right, y, &tag, t.text, 8.0);
             }
         }
 
