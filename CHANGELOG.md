@@ -14,6 +14,12 @@
 - Times below 1 ms show two decimals.
 - With Auto Gain on, playback keeps the gain it has learned from one start to the next, where every press of play
   started measuring again. Every export still starts the same, whatever was played before it.
+- The audio processing needs about 1.9 times less CPU than 1.0.1, on average over the settings measured on an Apple M1.
+  The sound, the meters and the latency do not change with it.
+- The editor needs about 6 times less CPU than 1.0.1 while sound plays. With no sound playing, it needs about 75 times
+  less while the pointer moves over buttons or a band's gain changes. The picture does not change with it.
+- With no sound playing and nothing moving, the editor no longer redraws, where it drew every frame. Two open editors at
+  different window scales still redraw.
 
 ## 1.0.1 (2026-11-29)
 
