@@ -424,9 +424,8 @@ impl GainFollower {
 #[cfg(test)]
 mod tests {
     use super::{BlockMax, Detector, KEY_HP_OFF_HZ, KEY_LP_OFF_HZ, WALK};
-    use crate::keyboost::KeyBoost;
     use crate::lin_to_db;
-    use crate::parts::SlideMax;
+    use crate::parts::{one_pole, SlideMax};
 
     /// Runs `ops` (value, window; `usize::MAX` clears) through `BlockMax` and the queue, and asserts
     /// the same bits at every push.
@@ -594,17 +593,18 @@ mod tests {
         }
     }
 
-    /// The review's smallest case: Key Boost Freq swept 20 Hz and 20 kHz every 128 samples at +24 dB
-    /// and Q 10 for 2 s, then the boost off. The bell runs into NaN, and the levels must be the
-    /// queue's, bit for bit.
+    /// The queue protects the levels when a NaN is in the hold window. The key bell no longer
+    /// produces one, so the RMS accumulator is poisoned instead; the key filters and boost are off.
     #[test]
-    fn key_boost_nan_levels_equal_the_queue() {
+    fn nan_rms_levels_equal_the_queue() {
         let sr = 48_000.0;
         let mut det = Detector::default();
         det.alloc(sr);
-        det.set(sr, false, 10.0, KEY_HP_OFF_HZ, KEY_LP_OFF_HZ, 100.0);
-        // With its key filters off, the key path is the bell alone.
-        let mut bell = KeyBoost::default();
+        det.set(sr, true, 10.0, KEY_HP_OFF_HZ, KEY_LP_OFF_HZ, 100.0);
+        let coef = one_pole(10.0 * 1e-3, sr);
+        let mut ms = [0.0; 2];
+        let poison_at = (sr * 0.5) as usize;
+        let heal_at = sr as usize;
         let mut q = [SlideMax::default(), SlideMax::default()];
         for x in &mut q {
             x.alloc(det.hold_len + 4);
@@ -616,24 +616,48 @@ mod tests {
             seed ^= seed << 17;
             (seed >> 11) as f64 / (1u64 << 53) as f64 * 0.6 - 0.3
         };
-        let mut nan_seen = false;
-        for blk in 0..(3 * sr as usize) / 128 {
-            // 750 blocks swept (2 s), then 375 with the boost off.
-            let freq = if blk % 2 == 0 { 20.0f32 } else { 20_000.0 };
-            let gain = if blk < 750 { 24.0f32 } else { 0.0 };
-            det.set_boost(sr, freq, gain, 10.0);
-            bell.set(freq, gain, 10.0, sr);
-            for _ in 0..128 {
-                let (kl, kr) = (noise(), noise());
-                let (a, b) = (bell.run(0, kl).abs(), bell.run(1, kr).abs());
-                nan_seen |= a.is_nan() || b.is_nan();
-                let l = [lin_to_db(q[0].push(a, det.hold_len)), lin_to_db(q[1].push(b, det.hold_len))];
-                let top = l[0].max(l[1]);
-                let want = [l[0] + (top - l[0]) * det.link, l[1] + (top - l[1]) * det.link];
-                assert_eq!(det.levels(kl, kr).map(f64::to_bits), want.map(f64::to_bits), "block {blk}");
+        let (mut fast_before, mut slow_seen, mut fast_after) = (false, false, false);
+        let mut nan_in_window = false;
+        for i in 0..(2.0 * sr) as usize {
+            if i == poison_at {
+                det.ms[0] = f64::NAN;
+                ms[0] = f64::NAN;
+            }
+            if i == heal_at {
+                det.ms[0] = 0.0;
+                ms[0] = 0.0;
+            }
+            let (kl, kr) = (noise(), noise());
+            let ks = [kl, kr];
+            let mut l = [0.0; 2];
+            for (c, &k) in ks.iter().enumerate() {
+                ms[c] += (k * k - ms[c]) * coef;
+                if ms[c] < 1e-30 {
+                    ms[c] = 0.0;
+                }
+                let a = ms[c].sqrt();
+                let held = q[c].push(a, det.hold_len);
+                if c == 0 && held.is_nan() {
+                    nan_in_window = true;
+                }
+                l[c] = lin_to_db(held);
+            }
+            let top = l[0].max(l[1]);
+            let want = [l[0] + (top - l[0]) * det.link, l[1] + (top - l[1]) * det.link];
+            assert_eq!(det.levels(kl, kr).map(f64::to_bits), want.map(f64::to_bits), "sample {i}");
+            let slow = det.hold[0].slow;
+            if i < poison_at && !slow {
+                fast_before = true;
+            }
+            if i >= poison_at && i < heal_at && slow {
+                slow_seen = true;
+            }
+            if i > heal_at + det.hold_len + 2 && !slow {
+                fast_after = true;
             }
         }
-        assert!(nan_seen, "the case must reach NaN");
+        assert!(nan_in_window, "the hold must see a NaN");
+        assert!(fast_before && slow_seen && fast_after, "fast={fast_before} slow={slow_seen} fast_after={fast_after}");
     }
 
     /// A window that grows a lot at every phase: the queue's bits, and no push after the change

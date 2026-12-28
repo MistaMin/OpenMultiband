@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Key Boost: a large, sudden jump down in frequency (such as 10 kHz to 100 Hz with 6 dB of boost) no longer
+  makes a section react to a level that is not there, and fast jumping no longer stops the section until it is
+  reset. Fixed settings sound exactly the same. Fast sweeps down across most of the range can sound different
+  too, as can smaller jumps down at very high boost and large jumps down with a cut.
 - Builds against OpenPluginSDK 5fd88a8. The sound, the parameters and saved sessions are unchanged, except as listed below.
 - VST3: a value sent at the first sample of playback or a render is in place from that sample, where the first
   moments could run on the previous value.
