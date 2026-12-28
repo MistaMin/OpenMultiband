@@ -83,11 +83,39 @@ pub fn target(gate: bool, level: f64, threshold: f64, ratio: f64, range: f64, kn
     }
 }
 
+/// The last result of a pure f64 function: equal input bits give equal output bits.
+#[derive(Clone, Copy)]
+struct Memo {
+    bits: u64,
+    out: f64,
+}
+
+impl Memo {
+    const fn new(bits: u64, out: f64) -> Self {
+        Self { bits, out }
+    }
+    /// `db_to_lin(+0.0) == 1.0`.
+    const fn exp() -> Self {
+        Self::new(0, 1.0)
+    }
+    #[inline(always)]
+    fn get(&mut self, x: f64, f: impl Fn(f64) -> f64) -> f64 {
+        let b = x.to_bits();
+        if b != self.bits {
+            self.bits = b;
+            self.out = f(x);
+        }
+        self.out
+    }
+}
+
 pub struct Gate {
     v: [f32; ix::COUNT],
     sr: f64,
     det: Detector,
     gain: [GainFollower; 2],
+    /// Last `db_to_lin(g)` per channel; reused while `g` keeps the same bits.
+    exp_gain: [Memo; 2],
     auto: AutoTime,
     /// Max of the target over the look-ahead window (opens early).
     early: [SlideMax; 2],
@@ -112,6 +140,7 @@ impl Default for Gate {
             sr: 48_000.0,
             det: Detector::default(),
             gain: Default::default(),
+            exp_gain: [Memo::exp(); 2],
             auto: AutoTime::default(),
             early: Default::default(),
             ramp: Default::default(),
@@ -155,6 +184,8 @@ impl Gate {
         let gate = (self.v[ix::MODE] as usize) == MODE_GATE;
         let thr = self.v[ix::THRESHOLD] as f64;
         let hyst = self.v[ix::HYSTERESIS] as f64;
+        // The threshold used while the gate is open: decided outside the loop.
+        let t_off = thr - hyst;
         let ratio = self.v[ix::RATIO] as f64;
         let range = self.v[ix::RANGE] as f64;
         let knee = self.v[ix::KNEE] as f64;
@@ -162,6 +193,8 @@ impl Gate {
         let mut lvl = [FLOOR_DB; 2];
         let auto = self.v[ix::AUTO_ATTACK] >= 0.5 || self.v[ix::AUTO_RELEASE] >= 0.5;
         let n = left.len().min(right.len());
+        // The look-ahead ramp window: a constant of the loop.
+        let w = self.look + 1;
         for i in 0..n {
             let mut work = 0.0f64;
             let (xl, xr) = (left[i] as f64, right[i] as f64);
@@ -177,12 +210,12 @@ impl Gate {
                 // Hysteresis: the threshold in use drops by `hyst` while open.
                 if l >= thr {
                     self.open[c] = true;
-                } else if l < thr - hyst {
+                } else if l < t_off {
                     self.open[c] = false;
                 }
-                let t_eff = if self.open[c] { thr - hyst } else { thr };
+                let t_eff = if self.open[c] { t_off } else { thr };
                 let mut t = target(gate, l, t_eff, ratio, range, knee);
-                let t_early = self.ramp[c].push(self.early[c].push(t, self.look + 1), self.look + 1);
+                let t_early = self.ramp[c].push(self.early[c].push(t, w), w);
                 if l >= t_eff {
                     self.hold_left[c] = self.hold;
                 }
@@ -195,7 +228,7 @@ impl Gate {
                 let g = self.gain[c].step(t, self.rel, self.att);
                 work = work.min(g);
                 let d = self.delay[c].push(x[c] as f32, self.look) as f64;
-                y[c] = d * db_to_lin(g);
+                y[c] = d * self.exp_gain[c].get(g, db_to_lin);
                 out[c] = out[c].min(g);
                 lvl[c] = lvl[c].max(l);
             }

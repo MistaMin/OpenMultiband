@@ -251,16 +251,148 @@ impl Delay {
         self.buf.fill(0.0);
     }
 
+    /// `push` over a block whose delayed samples nobody reads: stores `x` only.
     #[inline]
-    fn push(&mut self, x: f32, d: usize) -> f32 {
+    fn feed(&mut self, mut x: &[f32], d: usize) {
         let n = self.buf.len();
         if n == 0 || d == 0 {
+            return;
+        }
+        if x.len() <= 8 {
+            // Short blocks: the copy below costs more than a plain loop.
+            for v in x {
+                self.buf[self.pos] = *v;
+                self.pos = if self.pos + 1 == n { 0 } else { self.pos + 1 };
+            }
+            return;
+        }
+        while !x.is_empty() {
+            let m = x.len().min(n - self.pos);
+            self.buf[self.pos..self.pos + m].copy_from_slice(&x[..m]);
+            self.pos = (self.pos + m) % n;
+            x = &x[m..];
+        }
+    }
+
+    /// `push` over a block, in place: `x` becomes the delayed samples and the ring keeps the input.
+    #[inline]
+    fn run(&mut self, x: &mut [f32], d: usize) {
+        let n = self.buf.len();
+        if n == 0 || d == 0 {
+            return;
+        }
+        let d = d.min(n - 1);
+        if d == 0 {
+            // One slot: the delayed sample is the one just stored.
+            self.feed(x, 1);
+            return;
+        }
+        if x.len() <= 16 {
+            // Short blocks: the copies below cost more than a plain loop.
+            for v in x.iter_mut() {
+                let r = if self.pos >= d { self.pos - d } else { self.pos + n - d };
+                self.buf[self.pos] = *v;
+                *v = self.buf[r];
+                self.pos = if self.pos + 1 == n { 0 } else { self.pos + 1 };
+            }
+            return;
+        }
+        let mut tmp = [0.0f32; 64];
+        let mut i = 0;
+        while i < x.len() {
+            let w = (self.pos + i) % n;
+            let r = (w + n - d) % n;
+            // Reads come before writes within a step, so a step may not reach past d samples.
+            let m = (x.len() - i).min(d).min(n - w).min(n - r).min(tmp.len());
+            tmp[..m].copy_from_slice(&self.buf[r..r + m]);
+            self.buf[w..w + m].copy_from_slice(&x[i..i + m]);
+            x[i..i + m].copy_from_slice(&tmp[..m]);
+            i += m;
+        }
+        self.pos = (self.pos + x.len()) % n;
+    }
+}
+
+// max(m, |x|) over a block: order does not matter for a maximum, so lanes give the same bits.
+#[inline]
+fn peak(m: f32, x: &[f32]) -> f32 {
+    if x.len() < 8 {
+        return x.iter().fold(m, |m, v| m.max(v.abs()));
+    }
+    let mut lanes = [m; 8];
+    let (chunks, rest) = x.as_chunks::<8>();
+    for c in chunks {
+        for (l, v) in lanes.iter_mut().zip(c) {
+            let v = v.abs();
+            *l = if v > *l { v } else { *l };
+        }
+    }
+    let rest = rest.iter().fold(m, |m, v| m.max(v.abs()));
+    lanes.iter().fold(rest, |m, v| m.max(*v))
+}
+
+#[cfg(test)]
+mod delay_block_tests {
+    use super::{peak, Delay};
+
+    /// The per-sample ring that `feed` and `run` replace.
+    fn push(d: &mut Delay, x: f32, lat: usize) -> f32 {
+        let n = d.buf.len();
+        if n == 0 || lat == 0 {
             return x;
         }
-        self.buf[self.pos] = x;
-        let r = self.buf[(self.pos + n - d.min(n - 1)) % n];
-        self.pos = (self.pos + 1) % n;
+        d.buf[d.pos] = x;
+        let r = d.buf[(d.pos + n - lat.min(n - 1)) % n];
+        d.pos = (d.pos + 1) % n;
         r
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn block_ring_matches_per_sample_ring() {
+        let mut seed = 1u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        for len in [1usize, 2, 3, 7, 64, 65, 100, 500] {
+            for lat in [0usize, 1, 2, 5, 63, 64, 65, 200, 499, 600] {
+                let (mut want, mut run, mut feed) = (Delay::default(), Delay::default(), Delay::default());
+                want.alloc(len);
+                run.alloc(len);
+                feed.alloc(len);
+                for turn in 0..40 {
+                    // Every other block ends beside a border of the short paths, so they are crossed both ways.
+                    let m = if turn % 2 == 0 { rnd() % 300 } else { [1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65][rnd() as usize % 13] } as usize;
+                    let xs: Vec<f32> = (0..m).map(|_| (rnd() % 2001) as f32 - 1000.0).collect();
+                    let expect: Vec<f32> = xs.iter().map(|&x| push(&mut want, x, lat)).collect();
+                    let mut got = xs.clone();
+                    run.run(&mut got, lat);
+                    feed.feed(&xs, lat);
+                    assert_eq!(bits(&got), bits(&expect), "run out: len {len} lat {lat}");
+                    assert_eq!((bits(&run.buf), run.pos), (bits(&want.buf), want.pos), "run state: len {len} lat {lat}");
+                    assert_eq!((bits(&feed.buf), feed.pos), (bits(&want.buf), want.pos), "feed state: len {len} lat {lat}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_peak_matches_per_sample_peak() {
+        let mut seed = 1u32;
+        for m in [0.0f32, 500.0] {
+            for len in (0..70).chain(0..70).chain([300, 1, 7, 8, 9]) {
+                let xs: Vec<f32> = (0..len).map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((seed >> 8) % 2001) as f32 - 1000.0
+                }).collect();
+                let want = xs.iter().fold(m, |m, x| m.max(x.abs()));
+                assert_eq!(peak(m, &xs).to_bits(), want.to_bits(), "len {len} from {m}");
+            }
+        }
     }
 }
 
@@ -527,6 +659,12 @@ impl OpenMultiband {
     }
 
     fn run(&mut self, left: &mut [f32], right: &mut [f32], key: Option<[&[f32]; 2]>) {
+        // A smoothed value that has stopped: one more step gives back the same bits.
+        // At 1 or 2 samples asking costs more than the per-sample loop, hence `n > 2` at each use.
+        #[inline]
+        fn still(v: f32, target: f32, k: f32) -> bool {
+            (v + (target - v) * k).to_bits() == v.to_bits()
+        }
         let n = left.len();
         if self.dip <= 0.0 && self.topology_pending() {
             self.apply_topology();
@@ -540,12 +678,20 @@ impl OpenMultiband {
         self.autogain.feed_raw(left, right);
 
         let mut peak_in = [0.0f32; 2];
-        for i in 0..n {
-            self.in_gain += (self.in_gain_target - self.in_gain) * self.smooth;
-            left[i] *= self.in_gain;
-            right[i] *= self.in_gain;
-            peak_in[0] = peak_in[0].max(left[i].abs());
-            peak_in[1] = peak_in[1].max(right[i].abs());
+        if n > 2 && still(self.in_gain, self.in_gain_target, self.smooth) {
+            let g = self.in_gain;
+            for v in left.iter_mut().chain(right.iter_mut()) {
+                *v *= g;
+            }
+            peak_in = [peak(0.0, left), peak(0.0, right)];
+        } else {
+            for i in 0..n {
+                self.in_gain += (self.in_gain_target - self.in_gain) * self.smooth;
+                left[i] *= self.in_gain;
+                right[i] *= self.in_gain;
+                peak_in[0] = peak_in[0].max(left[i].abs());
+                peak_in[1] = peak_in[1].max(right[i].abs());
+            }
         }
 
         // Split into 1..=6 bands plus matched all-pass phase reference.
@@ -554,9 +700,9 @@ impl OpenMultiband {
 
         let max_band_lat = self.max_band_latency();
         let total_lat = max_band_lat + self.limiter.module.latency();
-        for i in 0..n {
-            self.pre[0][i] = self.pre_delay[0].push(self.ref_raw[0][i], total_lat);
-            self.pre[1][i] = self.pre_delay[1].push(self.ref_raw[1][i], total_lat);
+        for c in 0..2 {
+            self.pre[c][..n].copy_from_slice(&self.ref_raw[c][..n]);
+            self.pre_delay[c].run(&mut self.pre[c][..n], total_lat);
         }
 
         self.sum[0][..n].fill(0.0);
@@ -610,10 +756,8 @@ impl OpenMultiband {
                     let s = &mut band.sections[si];
                     let lat = s.module.latency();
                     if !s.on && s.fade <= 0.0 {
-                        for i in 0..n {
-                            bl[i] = s.dry[0].push(bl[i], lat);
-                            br[i] = s.dry[1].push(br[i], lat);
-                        }
+                        s.dry[0].run(bl, lat);
+                        s.dry[1].run(br, lat);
                         self.shared.band_section(b, si, [0.0; 2], [-200.0; 2], false);
                         continue;
                     }
@@ -627,15 +771,22 @@ impl OpenMultiband {
                         None => s.module.process_keyed(bl, br, &self.sec_dry[0][..n], &self.sec_dry[1][..n]),
                     }
                     let target = if s.on { 1.0 } else { 0.0 };
-                    for i in 0..n {
-                        let dl = s.dry[0].push(self.sec_dry[0][i], lat);
-                        let dr = s.dry[1].push(self.sec_dry[1][i], lat);
-                        if s.fade != target {
-                            s.fade = if s.fade < target { (s.fade + step).min(1.0) } else { (s.fade - step).max(0.0) };
-                        }
-                        if s.fade < 1.0 {
-                            bl[i] = dl + (bl[i] - dl) * s.fade;
-                            br[i] = dr + (br[i] - dr) * s.fade;
+                    if target == 1.0 && s.fade == 1.0 {
+                        // Fully on: the dry copy is never mixed in, only kept for later.
+                        s.dry[0].feed(&self.sec_dry[0][..n], lat);
+                        s.dry[1].feed(&self.sec_dry[1][..n], lat);
+                    } else {
+                        s.dry[0].run(&mut self.sec_dry[0][..n], lat);
+                        s.dry[1].run(&mut self.sec_dry[1][..n], lat);
+                        for i in 0..n {
+                            let (dl, dr) = (self.sec_dry[0][i], self.sec_dry[1][i]);
+                            if s.fade != target {
+                                s.fade = if s.fade < target { (s.fade + step).min(1.0) } else { (s.fade - step).max(0.0) };
+                            }
+                            if s.fade < 1.0 {
+                                bl[i] = dl + (bl[i] - dl) * s.fade;
+                                br[i] = dr + (br[i] - dr) * s.fade;
+                            }
                         }
                     }
                     let got = s.module.view(&mut self.view);
@@ -652,36 +803,71 @@ impl OpenMultiband {
                 }
             }
 
+            // Align to the longest band. Its output is read in place below.
+            if !skip_chain {
+                band.align[0].run(bl, align_d);
+                band.align[1].run(br, align_d);
+            }
+
             let byp_target = if band.bypass { 1.0 } else { 0.0 };
+            // The dry copy is read only while the band is, or may turn, bypassed.
+            if skip_chain || band.bypass_fade > 0.0 || byp_target > 0.0 {
+                band.dry_band[0].run(&mut self.band_dry_l[..n], max_band_lat);
+                band.dry_band[1].run(&mut self.band_dry_r[..n], max_band_lat);
+            } else {
+                band.dry_band[0].feed(&self.band_dry_l[..n], max_band_lat);
+                band.dry_band[1].feed(&self.band_dry_r[..n], max_band_lat);
+            }
+
             let mut band_peak = 0.0f32;
-            for i in 0..n {
-                let dry_l = band.dry_band[0].push(self.band_dry_l[i], max_band_lat);
-                let dry_r = band.dry_band[1].push(self.band_dry_r[i], max_band_lat);
-                band.gain += (band.gain_target - band.gain) * smooth;
-                band.aud += (aud_target - band.aud) * smooth;
-                if band.bypass_fade != byp_target {
-                    band.bypass_fade = if band.bypass_fade < byp_target {
-                        (band.bypass_fade + step).min(1.0)
-                    } else {
-                        (band.bypass_fade - step).max(0.0)
-                    };
+            let plain = n > 2
+                && !skip_chain
+                && band.bypass_fade == 0.0
+                && byp_target == 0.0
+                && still(band.gain, band.gain_target, smooth)
+                && still(band.aud, aud_target, smooth);
+            if plain {
+                let (g, a) = (band.gain, band.aud);
+                for v in bl.iter_mut().chain(br.iter_mut()) {
+                    *v = *v * g * a;
                 }
-                let (wl, wr) = if skip_chain {
-                    (dry_l, dry_r)
-                } else {
-                    let al = band.align[0].push(bl[i], align_d) * band.gain;
-                    let ar = band.align[1].push(br[i], align_d) * band.gain;
-                    if band.bypass_fade > 0.0 {
-                        (al + (dry_l - al) * band.bypass_fade, ar + (dry_r - ar) * band.bypass_fade)
-                    } else {
-                        (al, ar)
+                band_peak = peak(peak(0.0, bl), br);
+                for (s, v) in self.sum[0][..n].iter_mut().zip(bl.iter()) {
+                    *s += *v;
+                }
+                for (s, v) in self.sum[1][..n].iter_mut().zip(br.iter()) {
+                    *s += *v;
+                }
+            } else {
+                for i in 0..n {
+                    let dry_l = self.band_dry_l[i];
+                    let dry_r = self.band_dry_r[i];
+                    band.gain += (band.gain_target - band.gain) * smooth;
+                    band.aud += (aud_target - band.aud) * smooth;
+                    if band.bypass_fade != byp_target {
+                        band.bypass_fade = if band.bypass_fade < byp_target {
+                            (band.bypass_fade + step).min(1.0)
+                        } else {
+                            (band.bypass_fade - step).max(0.0)
+                        };
                     }
-                };
-                let ol = wl * band.aud;
-                let or = wr * band.aud;
-                band_peak = band_peak.max(ol.abs()).max(or.abs());
-                self.sum[0][i] += ol;
-                self.sum[1][i] += or;
+                    let (wl, wr) = if skip_chain {
+                        (dry_l, dry_r)
+                    } else {
+                        let al = bl[i] * band.gain;
+                        let ar = br[i] * band.gain;
+                        if band.bypass_fade > 0.0 {
+                            (al + (dry_l - al) * band.bypass_fade, ar + (dry_r - ar) * band.bypass_fade)
+                        } else {
+                            (al, ar)
+                        }
+                    };
+                    let ol = wl * band.aud;
+                    let or = wr * band.aud;
+                    band_peak = band_peak.max(ol.abs()).max(or.abs());
+                    self.sum[0][i] += ol;
+                    self.sum[1][i] += or;
+                }
             }
             self.shared.band_summary(b, if skip_chain { 0.0 } else { net_gain_db }, lin_to_db(band_peak));
         }
@@ -694,10 +880,8 @@ impl OpenMultiband {
             let s = &mut self.limiter;
             let lat = s.module.latency();
             if !s.on && s.fade <= 0.0 {
-                for i in 0..n {
-                    left[i] = s.dry[0].push(left[i], lat);
-                    right[i] = s.dry[1].push(right[i], lat);
-                }
+                s.dry[0].run(left, lat);
+                s.dry[1].run(right, lat);
                 self.shared.limiter([0.0; 2], [-200.0; 2], false);
             } else {
                 if s.on && s.fade <= 0.0 {
@@ -707,15 +891,21 @@ impl OpenMultiband {
                 self.sec_dry[1][..n].copy_from_slice(right);
                 s.module.process_keyed(left, right, &self.sec_dry[0][..n], &self.sec_dry[1][..n]);
                 let target = if s.on { 1.0 } else { 0.0 };
-                for i in 0..n {
-                    let dl = s.dry[0].push(self.sec_dry[0][i], lat);
-                    let dr = s.dry[1].push(self.sec_dry[1][i], lat);
-                    if s.fade != target {
-                        s.fade = if s.fade < target { (s.fade + step).min(1.0) } else { (s.fade - step).max(0.0) };
-                    }
-                    if s.fade < 1.0 {
-                        left[i] = dl + (left[i] - dl) * s.fade;
-                        right[i] = dr + (right[i] - dr) * s.fade;
+                if target == 1.0 && s.fade == 1.0 {
+                    s.dry[0].feed(&self.sec_dry[0][..n], lat);
+                    s.dry[1].feed(&self.sec_dry[1][..n], lat);
+                } else {
+                    s.dry[0].run(&mut self.sec_dry[0][..n], lat);
+                    s.dry[1].run(&mut self.sec_dry[1][..n], lat);
+                    for i in 0..n {
+                        let (dl, dr) = (self.sec_dry[0][i], self.sec_dry[1][i]);
+                        if s.fade != target {
+                            s.fade = if s.fade < target { (s.fade + step).min(1.0) } else { (s.fade - step).max(0.0) };
+                        }
+                        if s.fade < 1.0 {
+                            left[i] = dl + (left[i] - dl) * s.fade;
+                            right[i] = dr + (right[i] - dr) * s.fade;
+                        }
                     }
                 }
                 let got = s.module.view(&mut self.view);
@@ -733,18 +923,28 @@ impl OpenMultiband {
         let delta_to = if self.delta { 1.0 } else { 0.0 };
 
         // Apply Output Gain & Zero-Latency/Topology Dip; feed AutoGain before Delta.
-        for i in 0..n {
-            self.out_gain += (self.out_gain_target - self.out_gain) * smooth;
-            if self.dip != dip_to {
-                self.dip = if self.dip < dip_to { (self.dip + self.dip_step).min(1.0) } else { (self.dip - self.dip_step).max(0.0) };
-            }
+        if n > 2 && self.dip == dip_to && still(self.out_gain, self.out_gain_target, smooth) {
             let g = self.out_gain * self.dip;
-            left[i] *= g;
-            right[i] *= g;
-            peak_out[0] = peak_out[0].max(left[i].abs());
-            peak_out[1] = peak_out[1].max(right[i].abs());
+            for v in left.iter_mut().chain(right.iter_mut()) {
+                *v *= g;
+            }
+            peak_out = [peak(0.0, left), peak(0.0, right)];
             // Store g in sum[0] temporarily so Delta scales pre identically sample-by-sample.
-            self.sum[0][i] = g;
+            self.sum[0][..n].fill(g);
+        } else {
+            for i in 0..n {
+                self.out_gain += (self.out_gain_target - self.out_gain) * smooth;
+                if self.dip != dip_to {
+                    self.dip = if self.dip < dip_to { (self.dip + self.dip_step).min(1.0) } else { (self.dip - self.dip_step).max(0.0) };
+                }
+                let g = self.out_gain * self.dip;
+                left[i] *= g;
+                right[i] *= g;
+                peak_out[0] = peak_out[0].max(left[i].abs());
+                peak_out[1] = peak_out[1].max(right[i].abs());
+                // Store g in sum[0] temporarily so Delta scales pre identically sample-by-sample.
+                self.sum[0][i] = g;
+            }
         }
         self.shared.peaks(peak_in, peak_out);
         self.autogain.feed_out(left, right);

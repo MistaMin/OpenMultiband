@@ -192,6 +192,25 @@ fn lin_to_db(v: f64) -> f64 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Memo(u64, f64);
+
+impl Default for Memo {
+    fn default() -> Self {
+        Memo(0x7ff8_dead_beef_0001, 0.0)
+    }
+}
+
+impl Memo {
+    #[inline(always)]
+    fn get(&mut self, x: f64, f: impl Fn(f64) -> f64) -> f64 {
+        if x.to_bits() != self.0 {
+            *self = Memo(x.to_bits(), f(x));
+        }
+        self.1
+    }
+}
+
 #[inline]
 fn clean(x: f32) -> f32 {
     if x.is_finite() {
@@ -276,6 +295,7 @@ pub struct Decompressor {
     m_ms: f64,
     m_range: f64,
     m_crest: f64,
+    memo: [Memo; 6],
 
     meters: Meters,
     view: [f32; view::LEN],
@@ -327,6 +347,7 @@ impl Default for Decompressor {
             m_ms: 0.0,
             m_range: 0.0,
             m_crest: 0.0,
+            memo: Default::default(),
             meters: Meters::default(),
             view: [0.0; view::LEN],
         };
@@ -423,6 +444,7 @@ impl Decompressor {
         }
     }
 
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     fn run(&mut self, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>) {
         if !self.ready {
             return;
@@ -437,74 +459,99 @@ impl Decompressor {
         let target = self.f(ix::MATCH_TARGET);
         let (ksm, knee, mut att, mut rel, kwin, link, la) = (self.ksm, self.knee, self.attack, self.release, self.kwin, self.link, self.la);
         let ceiling = self.ceiling;
+        let gate_lin = db_to_lin(2.0 * MATCH_GATE_DB);
+        let range_max = PARAMS[ix::RANGE].max as f64;
+        let keys = if ext { key } else { None };
+        let hp = self.v[ix::KEY_HIGH_PASS];
+        let lp = self.v[ix::KEY_LOW_PASS];
+        let key_off = !(hp > KEY_HP_OFF_HZ * 1.001)
+            && !(lp < KEY_LP_OFF_HZ * 0.999 && (lp as f64) < 0.45 * self.sr)
+            && !(self.v[ix::KEY_BOOST].abs() > 1e-3);
 
         let mut gain_max = [f64::NEG_INFINITY; 2];
         let mut gain_now = [0.0f64; 2];
         let auto = self.on(ix::AUTO_ATTACK) || self.on(ix::AUTO_RELEASE);
-        let mut det_max = [f64::NEG_INFINITY; 2];
+        let mut det_max = [0.0f64; 2];
         let mut thr_last = [self.thr.v; 2];
         let mut lim_min = 1.0f32;
+        let smooth_idle = self.thr.v == self.thr.t
+            && self.slope.v == self.slope.t
+            && self.range.v == self.range.t
+            && self.crest.v == self.crest.t
+            && self.mix.v == self.mix.t
+            && self.trim.v == self.trim.t;
+        let (mut thr, mut slope, mut range, mut crest, mut mix, mut trim) =
+            (self.thr.v, self.slope.v, self.range.v, self.crest.v, self.mix.v, self.trim.v as f32);
 
         for i in 0..n {
-            let thr = self.thr.step(ksm);
-            let slope = self.slope.step(ksm);
-            let range = self.range.step(ksm);
-            let crest = self.crest.step(ksm);
-            let mix = self.mix.step(ksm);
-            let trim = self.trim.step(ksm) as f32;
+            if !smooth_idle {
+                thr = self.thr.step(ksm);
+                slope = self.slope.step(ksm);
+                range = self.range.step(ksm);
+                crest = self.crest.step(ksm);
+                mix = self.mix.step(ksm);
+                trim = self.trim.step(ksm) as f32;
+            }
 
             let x = [clean(left[i]), clean(right[i])];
+            let xf = [x[0] as f64, x[1] as f64];
 
             // Match: programme crest factor on the input (both channels).
             let pk_in = x[0].abs().max(x[1].abs()) as f64;
             self.m_pk = pk_in.max(self.m_pk * self.kmatch_pk);
-            let p2 = 0.5 * ((x[0] as f64) * (x[0] as f64) + (x[1] as f64) * (x[1] as f64));
+            let p2 = 0.5 * (xf[0] * xf[0] + xf[1] * xf[1]);
             self.m_ms += (p2 - self.m_ms) * self.kmatch_ms;
             if self.m_ms < 1.0e-30 {
                 self.m_ms = 0.0;
             }
-            if self.m_ms > db_to_lin(2.0 * MATCH_GATE_DB) {
-                self.m_crest = lin_to_db(self.m_pk) - 10.0 * self.m_ms.log10();
-                let want = match_range_db(self.m_crest, target, PARAMS[ix::RANGE].max as f64);
+            if self.m_ms > gate_lin {
+                self.m_crest = self.memo[4].get(self.m_pk, lin_to_db) - 10.0 * self.memo[5].get(self.m_ms, |v| v.log10());
+                let want = match_range_db(self.m_crest, target, range_max);
                 self.m_range += (want - self.m_range) * self.kmatch_sm;
             }
 
-            let d = match key {
-                Some((kl, kr)) if ext => [
+            let d = match keys {
+                Some((kl, kr)) => [
                     clean(kl.get(i).copied().unwrap_or(0.0)) as f64,
                     clean(kr.get(i).copied().unwrap_or(0.0)) as f64,
                 ],
-                _ => [x[0] as f64, x[1] as f64],
+                None => xf,
             };
 
             let mut e = [0.0f64; 2];
             let mut body = [0.0f64; 2];
             for c in 0..2 {
-                let k = self.key_boost.run(c, self.lp[c].run(self.hp[c].run(d[c])));
+                let k = if key_off { d[c] } else { self.key_boost.run(c, self.lp[c].run(self.hp[c].run(d[c]))) };
                 self.ms[c] += (k * k - self.ms[c]) * kwin;
                 if self.ms[c] < 1.0e-30 {
                     self.ms[c] = 0.0;
                 }
-                let rms = self.ms[c].sqrt();
+                let rms = if det == DET_PEAK { 0.0 } else { self.ms[c].sqrt() };
                 let fast = if det == DET_RMS { rms } else { k.abs() };
-                det_max[c] = det_max[c].max(lin_to_db(fast));
+                det_max[c] = det_max[c].max(fast);
                 let held = self.ramp[c].push(self.smax[c].push(fast, la + 1 + self.hold), la + 1);
-                e[c] = lin_to_db(self.fol[c].step(held, att, rel, 0));
-                body[c] = lin_to_db(rms);
+                e[c] = self.memo[c].get(self.fol[c].step(held, att, rel, 0), lin_to_db);
+                if transient {
+                    body[c] = lin_to_db(rms);
+                }
             }
             let emax = e[0].max(e[1]);
-            let bmax = body[0].max(body[1]);
             let range_eff = if match_on { range.min(self.m_range) } else { range };
 
             let mut g = [1.0f32; 2];
             for c in 0..2 {
                 let lev = e[c] + link * (emax - e[c]);
-                let t = if transient { transient_threshold_db(thr, body[c] + link * (bmax - body[c]), crest) } else { thr };
+                let t = if transient {
+                    let bmax = body[0].max(body[1]);
+                    transient_threshold_db(thr, body[c] + link * (bmax - body[c]), crest)
+                } else {
+                    thr
+                };
                 thr_last[c] = t;
                 let gd = curve(lev, t, slope, knee, range_eff);
                 gain_max[c] = gain_max[c].max(gd);
                 gain_now[c] = gd;
-                g[c] = (1.0 + mix * (db_to_lin(gd) - 1.0)) as f32 * trim;
+                g[c] = (1.0 + mix * (self.memo[2 + c].get(gd, db_to_lin) - 1.0)) as f32 * trim;
             }
 
             let yl = self.dl[0].push(x[0], la) * g[0];
@@ -536,9 +583,9 @@ impl Decompressor {
         if n > 0 {
             for c in 0..2 {
                 self.view[view::GAIN + c] = gain_max[c] as f32;
-                self.view[view::DETECTOR + c] = det_max[c] as f32;
+                self.view[view::DETECTOR + c] = lin_to_db(det_max[c]) as f32;
                 self.view[view::THRESHOLD + c] = thr_last[c] as f32;
-                self.view[view::ENVELOPE + c] = lin_to_db(self.fol[c].level()) as f32;
+                self.view[view::ENVELOPE + c] = self.memo[c].get(self.fol[c].level(), lin_to_db) as f32;
             }
             self.view[view::CEILING] = red;
             self.view[view::MATCH_CREST] = self.m_crest as f32;

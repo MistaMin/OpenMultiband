@@ -14,6 +14,7 @@
 pub mod analyser;
 pub mod kit;
 pub mod raster;
+mod fast;
 pub mod theme;
 mod view3d;
 
@@ -24,7 +25,8 @@ use openplugin::core::editor::{
     AccessAction, AccessNode, AccessRange, AccessRole, DamageRect, DamageTracker, Key, Modifiers, ParamMenu, ParamMenuAction, SizeRange, TextEdit, Tooltip,
 };
 use openplugin::core::{Editor, EditorHost, EditorState, Frame};
-use openplugin::dri::goodlookindri::scene::{Point, Rect, Scene};
+use openplugin::dri::goodlookindri::color::Color;
+use openplugin::dri::goodlookindri::scene::{Cmd, Point, Rect, Scene};
 use openplugin::dri::{ControlSet, SceneCanvas};
 
 use crate::crossover::{FREQ_MAX, FREQ_MIN};
@@ -376,6 +378,103 @@ fn limiter_dot_hit() -> R {
     (x - 10.0, y - 10.0, 20.0, 20.0)
 }
 
+/// The hidden area under an open settings panel: a curve piece entirely inside it is covered by
+/// the opaque panel fill, so it can be skipped without changing a pixel.
+fn inside_panel(pts: &[Point], r: R) -> bool {
+    let mut x0 = f32::MAX;
+    let mut y0 = f32::MAX;
+    let mut x1 = f32::MIN;
+    let mut y1 = f32::MIN;
+    for p in pts {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    // 5 points cover the widest stroke (2 pt) plus its anti-aliasing at the smallest scale (0.25).
+    x0 - 5.0 >= r.0 && y0 - 5.0 >= r.1 && x1 + 5.0 <= r.0 + r.2 && y1 + 5.0 <= r.1 + r.3
+}
+
+/// `kit::curve` with pieces hidden under `hole` left out; piece boundaries are unchanged.
+fn curve_hole(s: &mut Scene, points: Vec<Point>, c: Color, width: f32, hole: Option<R>) {
+    if points.len() < 2 {
+        return;
+    }
+    for start in (0..points.len() - 1).step_by(8) {
+        let piece = &points[start..=(start + 8).min(points.len() - 1)];
+        if hole.is_some_and(|r| inside_panel(piece, r)) {
+            continue;
+        }
+        s.stroke_poly(piece.to_vec(), c, width, false);
+    }
+}
+
+/// An opaque panel and its rounded border over an opaque sharp rectangle at whole or half-device-pixel
+/// edges: four small corner fills, an outer accent fill and an inner panel fill reproduce the sharp
+/// fill and the stroke's coverage and blend exactly, without the stroke's full-box distance loop.
+/// Exact only for radius 4 or more, widths 1 and 1.5 and whole-point rectangles; another shape needs the border test first.
+fn panel_fill_border(s: &mut Scene, t: &Theme, r: R, scale: f32) {
+    let exact = scale.is_finite()
+        && (scale * 2.0).fract() == 0.0
+        && (t.panel.0 >> 24) == 255
+        && (t.accent.0 >> 24) == 255;
+    if !exact {
+        s.fill_rect(rect(r), t.panel, t.panel, true);
+        s.stroke_round(rect(r), 4.0, t.accent, 1.0);
+        return;
+    }
+    for (x, y) in [(r.0, r.1), (r.0 + r.2 - 4.0, r.1), (r.0, r.1 + r.3 - 4.0), (r.0 + r.2 - 4.0, r.1 + r.3 - 4.0)] {
+        s.fill_rect(Rect::new(x, y, 4.0, 4.0), t.panel, t.panel, true);
+    }
+    let hw = ((scale * 1.0).max(1.0) * 0.5) / scale;
+    s.fill_round(rect(r).expanded(hw), 4.0 + hw, t.accent, t.accent, true);
+    s.fill_round(rect(r).reduced(hw, hw), (4.0 - hw).max(0.0), t.panel, t.panel, true);
+}
+
+/// Appends panel commands, replacing an opaque solid rounded fill followed by its opaque
+/// `StrokeRoundRect` with an outer accent fill and an inner fill. At whole and half scales from 2 up the stroke's
+/// partial-coverage ring lies outside the fill shape, so the two fills have the same coverage and
+/// blend as the stroke, without the stroke's distance loop over the whole box.
+/// Exact only for radius 4 or more, widths 1 and 1.5 and whole-point rectangles; another shape needs the border test first.
+fn append_panel_borders(dst: &mut Scene, src: Scene, scale: f32) {
+    let fast = scale.is_finite() && scale >= 2.0 && (scale * 2.0).fract() == 0.0;
+    let mut i = 0;
+    while i < src.cmds.len() {
+        if fast {
+            if let Cmd::StrokeRoundRect { rect, radius, color, width } = &src.cmds[i] {
+                if (color.0 >> 24) == 255
+                    && width.is_finite()
+                    && *width > 0.0
+                    && rect.x.is_finite()
+                    && rect.y.is_finite()
+                    && rect.w.is_finite()
+                    && rect.h.is_finite()
+                    && radius.is_finite()
+                {
+                    if let Some(Cmd::FillRoundRect { rect: fr, radius: frad, top, bottom, .. }) = i.checked_sub(1).map(|j| &src.cmds[j]) {
+                        let hw_dev = (*width * scale).max(1.0) * 0.5;
+                        if fr == rect
+                            && frad == radius
+                            && top == bottom
+                            && (top.0 >> 24) == 255
+                            && hw_dev >= 1.0
+                        {
+                            let fill = *top;
+                            let hw = hw_dev / scale;
+                            dst.fill_round(rect.expanded(hw), *radius + hw, *color, *color, true);
+                            dst.fill_round(rect.reduced(hw, hw), (*radius - hw).max(0.0), fill, fill, true);
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        dst.cmds.push(src.cmds[i].clone());
+        i += 1;
+    }
+}
+
 fn chips_start_x(sec: usize) -> f32 {
     match sec {
         0 => 322.0, // after ON + Gate/Expander Mode
@@ -486,7 +585,14 @@ pub struct MultibandEditor {
     modifiers: Modifiers,
     keys_active: bool,
     canvas: SceneCanvas,
+    fast: fast::Fast,
     damage: DamageTracker,
+    tick_key: Option<(usize, u32)>,
+    spec_fixed: bool,
+    key_on: bool,
+    scale_changed: bool,
+    /// The device scale this window's last frame left in the SDK's global.
+    own_scale: Option<f32>,
 }
 
 type LinkDrag = (usize, f32, Vec<(usize, f32)>);
@@ -530,7 +636,13 @@ impl MultibandEditor {
             modifiers: Modifiers::NONE,
             keys_active: true,
             canvas: SceneCanvas::new(WIDTH as f32, HEIGHT as f32),
+            fast: fast::Fast::new(),
             damage: DamageTracker::new(),
+            tick_key: None,
+            spec_fixed: false,
+            key_on: false,
+            scale_changed: false,
+            own_scale: None,
         };
         e.build();
         e
@@ -897,8 +1009,10 @@ impl MultibandEditor {
 
     // ---- painting ----
 
-    fn paint_layer(&self, s: &mut Scene) {
+    /// Paints the static layer into `s`; returns where each part starts in it (`fast.rs` repaints only the parts that changed).
+    fn paint_layer(&self, s: &mut Scene) -> Vec<usize> {
         let t = self.t();
+        let mut marks = vec![0];
         s.fill_rect(Rect::new(0.0, 0.0, WIDTH as f32, HEIGHT as f32), t.bg, t.bg, true);
         s.text(Point::new(16.0, 27.0), "OpenMultiband", t.text, 15.0, false);
         s.text(Point::new(162.0, 27.0), "BANDS", t.dim, 8.5, false);
@@ -950,6 +1064,7 @@ impl MultibandEditor {
         let n_bands = self.active_bands();
         let any_solo = (0..n_bands).any(|b| self.values[LAYOUT.bands[b].solo] >= 0.5);
         for b in 0..n_bands {
+            marks.push(s.cmds.len());
             let (lo, hi) = self.band_bounds(b);
             let x0 = mb_freq_x(lo);
             let x1 = mb_freq_x(hi);
@@ -989,6 +1104,7 @@ impl MultibandEditor {
         // Draggable crossover vertical lines & frequency badges (cached; re-hashed when any xover moves).
         let mut prev_badge_right = MB_PLOT.0;
         for k in self.xovers_by_freq() {
+            marks.push(s.cmds.len());
             let f = self.values[P_XOVER_BASE + k];
             let x = mb_freq_x(f).clamp(MB_PLOT.0 + 4.0, MB_PLOT.0 + MB_PLOT.2 - 4.0);
             s.line(Point::new(x, MB_PLOT.1), Point::new(x, mb_bottom), t.text.with_alpha(0.75), 1.4);
@@ -1005,6 +1121,7 @@ impl MultibandEditor {
 
         // Band selector row + Master Limiter tab
         for b in 0..n_bands {
+            marks.push(s.cmds.len());
             let r = band_tab_rect(b, n_bands);
             let open = self.target == Target::Band(b);
             let bc = t.band(b);
@@ -1058,8 +1175,10 @@ impl MultibandEditor {
             }
         }
         // Band Link toggle
+        marks.push(s.cmds.len());
         kit::button(s, t, LINK_BUTTON, "LINK", self.band_link);
         // Master Limiter tab
+        marks.push(s.cmds.len());
         {
             let r = LIMITER_TAB;
             let open = self.target == Target::Limiter;
@@ -1073,6 +1192,7 @@ impl MultibandEditor {
         }
 
         // Section tabs (or Master Limiter heading)
+        marks.push(s.cmds.len());
         match self.target {
             Target::Band(b) => {
                 let bl = &LAYOUT.bands[b];
@@ -1096,6 +1216,7 @@ impl MultibandEditor {
         }
 
         // Main dynamics display (2D static grid; 3D terrain image blits in paint_live so cached layer stays warm).
+        marks.push(s.cmds.len());
         let sec_kind = self.active_sec_kind();
         if self.view3d {
             if self.terrain_img.img.is_none() {
@@ -1154,6 +1275,7 @@ impl MultibandEditor {
 
         // Settings chips
         for (i, (label, _)) in page(sec_kind).panels.iter().enumerate() {
+            marks.push(s.cmds.len());
             let open = self.panel == Some(i);
             let r = chip_rect(sec_kind, i);
             kit::button(s, t, r, label, open);
@@ -1164,13 +1286,15 @@ impl MultibandEditor {
 
         let non_panel = self.cells.len() - self.panel_cells;
         for (cell, c) in self.cells[..non_panel].iter().zip(self.controls.iter()) {
+            marks.push(s.cmds.len());
             kit::paint_static(s, t, cell);
             let focused = self.keys_active && self.controls.focused().is_some_and(|f| self.controls.get(f).is_some_and(|fc| fc.param == cell.param));
             kit::paint_value(s, t, cell, c, c.value(), focused);
         }
+        marks
     }
 
-    fn paint_live(&self, s: &mut Scene) {
+    fn paint_live(&self, s: &mut Scene, scale: f32) {
         let t = self.t();
         let n_bands = self.active_bands();
         let any_solo = (0..n_bands).any(|b| self.values[LAYOUT.bands[b].solo] >= 0.5);
@@ -1258,6 +1382,7 @@ impl MultibandEditor {
             let ink = if on { active_col } else { t.dim };
             let bottom = DISPLAY.1 + DISPLAY.3;
             let gr_col = if lifts(sec_kind) { t.ok } else { t.over };
+            let hole = self.panel.map(|p| panel_rect(sec_kind, p));
             let x_at = |k: usize| DISPLAY.0 + DISPLAY.2 * k as f32 / (TRACE_LEN - 1) as f32;
             let input: Vec<Point> = level.iter().enumerate().map(|(k, l)| Point::new(x_at(k), level_y(*l))).collect();
             let output: Vec<Point> = level.iter().zip(trace).enumerate().map(|(k, (l, g))| Point::new(x_at(k), level_y(l + g))).collect();
@@ -1271,26 +1396,29 @@ impl MultibandEditor {
                 kit::area(s, &band[first..], DISPLAY.1, gr_col.with_alpha(0.25));
             }
             let faint = 0.28;
-            kit::curve(s, input[..=first].to_vec(), t.in_line.with_alpha(faint), 1.0);
-            kit::curve(s, output[..=first].to_vec(), t.out_line.with_alpha(faint), 1.0);
-            kit::curve(s, band[..=first].to_vec(), gr_col.with_alpha(faint), 1.0);
-            kit::curve(s, input[first..].to_vec(), t.in_line, 1.0);
-            kit::curve(s, output[first..].to_vec(), if on { t.out_line } else { t.dim }, 1.5);
-            kit::curve(s, band[first..].to_vec(), gr_col, 1.2);
+            curve_hole(s, input[..=first].to_vec(), t.in_line.with_alpha(faint), 1.0, hole);
+            curve_hole(s, output[..=first].to_vec(), t.out_line.with_alpha(faint), 1.0, hole);
+            curve_hole(s, band[..=first].to_vec(), gr_col.with_alpha(faint), 1.0, hole);
+            curve_hole(s, input[first..].to_vec(), t.in_line, 1.0, hole);
+            curve_hole(s, output[first..].to_vec(), if on { t.out_line } else { t.dim }, 1.5, hole);
+            curve_hole(s, band[first..].to_vec(), gr_col, 1.2, hole);
             let pts: Vec<Point> = (0..=48)
                 .map(|k| {
                     let l = LO + (HI - LO) * k as f32 / 48.0;
                     Point::new(curve_x(l), level_y(curve_out(sec_kind, l as f64, &v) as f32))
                 })
                 .collect();
-            kit::curve(s, pts, ink, 2.0);
+            curve_hole(s, pts, ink, 2.0, hole);
             if live.active {
                 let l = live.level[0].max(live.level[1]);
                 if l > LO {
                     let g = if live.gain[0].abs() >= live.gain[1].abs() { live.gain[0] } else { live.gain[1] };
                     let p = Point::new(curve_x(l), level_y(l + g));
-                    s.fill_ellipse_solid(Scene::ellipse_at(p, 5.0), t.text);
-                    s.stroke_ellipse(Scene::ellipse_at(p, 5.0), t.panel, 1.5);
+                    let hidden = hole.is_some_and(|r| p.x - 10.0 >= r.0 && p.x + 10.0 <= r.0 + r.2 && p.y - 10.0 >= r.1 && p.y + 10.0 <= r.1 + r.3);
+                    if !hidden {
+                        s.fill_ellipse_solid(Scene::ellipse_at(p, 5.0), t.text);
+                        s.stroke_ellipse(Scene::ellipse_at(p, 5.0), t.panel, 1.5);
+                    }
                 }
             }
             // The threshold tag is drawn last, after the traces, so no trace covers it.
@@ -1315,22 +1443,23 @@ impl MultibandEditor {
             kit::text_right(s, right, y, &ag, t.dim, 9.0);
             right -= goodlookindri_shell::text::width(&ag, 9.0) + 12.0;
         }
-        if self.shared.as_ref().is_some_and(|sh| sh.key_present()) {
+        if self.key_on {
             kit::text_right(s, right, y, "KEY IN", t.ok, 9.0);
         }
 
         // 5. Open settings panel over DISPLAY (fast fill_rect body so 2x DRI stays well under 33 ms).
         if let Some(p) = self.panel {
             let r = panel_rect(sec_kind, p);
-            s.fill_rect(rect(r), t.panel, t.panel, true);
-            s.stroke_round(rect(r), 4.0, t.accent, 1.0);
-            s.text(Point::new(r.0 + 16.0, r.1 + 17.0), page(sec_kind).panels[p].0, t.text, 9.5, false);
+            panel_fill_border(s, t, r, scale);
+            let mut ps = Scene::new();
+            ps.text(Point::new(r.0 + 16.0, r.1 + 17.0), page(sec_kind).panels[p].0, t.text, 9.5, false);
             for c in &self.cells[self.cells.len() - self.panel_cells..] {
                 if matches!(c.kind, Kind::Segmented) {
-                    s.text(Point::new(c.rect.0 - 76.0, c.rect.1 + c.rect.3 * 0.5), &c.label, t.dim, 9.0, false);
+                    ps.text(Point::new(c.rect.0 - 76.0, c.rect.1 + c.rect.3 * 0.5), &c.label, t.dim, 9.0, false);
                 }
-                kit::paint_static(s, t, c);
+                kit::paint_static(&mut ps, t, c);
             }
+            append_panel_borders(s, ps, scale);
         }
 
         // 6. IN / OUT peak meters.
@@ -1348,10 +1477,12 @@ impl MultibandEditor {
 
         // 7. Control values for the open panel only (non-panel controls live in the cached layer).
         let non_panel = self.cells.len() - self.panel_cells;
+        let mut pv = Scene::new();
         for (cell, c) in self.cells[non_panel..].iter().zip(self.controls.iter().skip(non_panel)) {
             let focused = self.keys_active && self.controls.focused().is_some_and(|f| self.controls.get(f).is_some_and(|fc| fc.param == cell.param));
-            kit::paint_value(s, t, cell, c, c.value(), focused);
+            kit::paint_value(&mut pv, t, cell, c, c.value(), focused);
         }
+        append_panel_borders(s, pv, scale);
     }
 }
 
@@ -1373,6 +1504,9 @@ impl Editor for MultibandEditor {
 
     fn bind(&mut self, state: Option<EditorState>) {
         self.shared = state.and_then(|s| s.downcast::<Shared>().ok());
+        self.key_on = self.shared.as_ref().is_some_and(|sh| sh.key_present());
+        self.tick_key = None;
+        self.scale_changed = true; // drawn at the next tick: a frame here would move the shared device scale once more
     }
 
     fn param_changed(&mut self, index: usize, plain: f32) {
@@ -1391,6 +1525,20 @@ impl Editor for MultibandEditor {
 
     fn tick(&mut self, dt: f32) {
         let Some(sh) = self.shared.clone() else { return };
+        // Another window's scale in the global shows in this one's curve fills, and this one's next frame puts its own back.
+        let mut changed = self.scale_changed || self.own_scale.is_some_and(|s| s != openplugin::dri::goodlookindri::hardware::device_scale());
+        self.scale_changed = false;
+        let key_now = sh.key_present();
+        let written_before = self.terrain.written;
+        let snap = (self.band_live, self.band_summary, self.lim_live, self.meters, self.auto_gain_db);
+        fn roll(d: &mut VecDeque<f32>, v: f32, changed: &mut bool) {
+            // A push leaves the trace as it was only when every value in it already is the new one.
+            if !*changed && d.iter().any(|x| x.to_bits() != v.to_bits()) {
+                *changed = true;
+            }
+            d.pop_front();
+            d.push_back(v);
+        }
         self.hist_acc += dt.max(0.0);
         let pushes = ((self.hist_acc * HIST_HZ) as usize).min(4);
         self.hist_acc = (self.hist_acc - pushes as f32 / HIST_HZ).min(1.0 / HIST_HZ);
@@ -1404,10 +1552,8 @@ impl Editor for MultibandEditor {
                 self.band_live[b][si] = l;
                 let g = if l.gain[0].abs() >= l.gain[1].abs() { l.gain[0] } else { l.gain[1] };
                 for _ in 0..pushes {
-                    self.band_trace[b][si].pop_front();
-                    self.band_trace[b][si].push_back(if l.active { g } else { 0.0 });
-                    self.band_level[b][si].pop_front();
-                    self.band_level[b][si].push_back(if l.active { l.level[0].max(l.level[1]) } else { -200.0 });
+                    roll(&mut self.band_trace[b][si], if l.active { g } else { 0.0 }, &mut changed);
+                    roll(&mut self.band_level[b][si], if l.active { l.level[0].max(l.level[1]) } else { -200.0 }, &mut changed);
                 }
             }
         }
@@ -1417,27 +1563,54 @@ impl Editor for MultibandEditor {
         let ll = self.lim_live;
         let lg = if ll.gain[0].abs() >= ll.gain[1].abs() { ll.gain[0] } else { ll.gain[1] };
         for _ in 0..pushes {
-            self.lim_trace.pop_front();
-            self.lim_trace.push_back(if ll.active { lg } else { 0.0 });
-            self.lim_level.pop_front();
-            self.lim_level.push_back(if ll.active { ll.level[0].max(ll.level[1]) } else { -200.0 });
+            roll(&mut self.lim_trace, if ll.active { lg } else { 0.0 }, &mut changed);
+            roll(&mut self.lim_level, if ll.active { ll.level[0].max(ll.level[1]) } else { -200.0 }, &mut changed);
         }
 
         self.auto_gain_db = sh.auto_gain_db();
-        for (c, tap) in self.taps.iter_mut().enumerate() {
-            sh.read_tap(c, tap);
-        }
         let sr = sh.sample_rate();
-        let [a, b, c, d] = &self.taps;
-        self.mb_spec[0].update(a, Some(b), sr, dt);
-        self.mb_spec[1].update(c, Some(d), sr, dt);
-        self.terrain.feed(&self.taps, sr, dt);
+        let head = sh.tap_head();
+        let key = (head, sr.to_bits());
+        if self.tick_key != Some(key) || !self.spec_fixed {
+            for (c, tap) in self.taps.iter_mut().enumerate() {
+                sh.read_tap(c, tap);
+            }
+            let before0 = self.mb_spec[0].db.clone();
+            let before1 = self.mb_spec[1].db.clone();
+            let [a, b, c, d] = &self.taps;
+            self.mb_spec[0].update(a, Some(b), sr, dt);
+            self.mb_spec[1].update(c, Some(d), sr, dt);
+            let same = |x: &[f32], y: &[f32]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits());
+            let same0 = same(&before0, &self.mb_spec[0].db);
+            let same1 = same(&before1, &self.mb_spec[1].db);
+            // dt >= 1 ms falls >= 0.04 dB, far above rounding from -120 up, so unchanged means every band is at its level and no dt can move it.
+            self.spec_fixed = dt >= 0.001 && same0 && same1;
+            self.tick_key = Some(key);
+            changed |= !(same0 && same1);
+        }
+        self.terrain_img.row_due |= self.terrain.feed(&self.taps, sr, dt);
 
         let (pin, pout) = sh.take_peaks();
         let fall = 24.0 * dt;
         for c in 0..2 {
             self.meters[0][c] = to_db(pin[c]).max(self.meters[0][c] - fall);
             self.meters[1][c] = to_db(pout[c]).max(self.meters[1][c] - fall);
+        }
+        let bits = |l: &Live| (l.gain[0].to_bits(), l.gain[1].to_bits(), l.level[0].to_bits(), l.level[1].to_bits(), l.active);
+        changed |= snap.0.iter().flatten().zip(self.band_live.iter().flatten()).any(|(a, b)| bits(a) != bits(b));
+        changed |= snap.1.iter().zip(&self.band_summary).any(|(a, b)| a.gain_db.to_bits() != b.gain_db.to_bits() || a.level_db.to_bits() != b.level_db.to_bits());
+        changed |= bits(&snap.2) != bits(&self.lim_live);
+        changed |= snap.3.iter().flatten().zip(self.meters.iter().flatten()).any(|(a, b)| a.to_bits() != b.to_bits());
+        changed |= snap.4.to_bits() != self.auto_gain_db.to_bits();
+        changed |= self.view3d && written_before != self.terrain.written;
+        changed |= key_now != self.key_on;
+        self.key_on = key_now;
+        if !changed {
+            // With no frame waiting, the last frame is already the one this row would draw.
+            if self.view3d && self.damage.pending().is_some_and(<[DamageRect]>::is_empty) {
+                self.terrain_img.row_due = false;
+            }
+            return;
         }
         self.damage.add_all();
     }
@@ -1449,6 +1622,7 @@ impl Editor for MultibandEditor {
 
     fn render(&mut self, scale: f32) -> Frame<'_> {
         self.sync();
+        let drawn_scale = openplugin::dri::goodlookindri::hardware::device_scale();
         if self.view3d {
             self.update_terrain_image(scale);
         }
@@ -1498,13 +1672,34 @@ impl Editor for MultibandEditor {
                 | (u64::from(focused_param == Some(cell.param)) << 3);
             mix(flags);
         }
+        // The scenes are built before this frame sets the device scale: kit::columns reads the last one.
+        let (s, w, fh) = fast::frame_size(scale);
+        let rebuild = !self.fast.layer_ready(h, s, w, fh);
         let mut layer = Scene::new();
-        self.paint_layer(&mut layer);
+        let mut marks = Vec::new();
+        if rebuild {
+            marks = self.paint_layer(&mut layer);
+        }
         let mut live = Scene::new();
-        self.paint_live(&mut live);
+        self.paint_live(&mut live, s);
+        // The shape of the layer (theme, page, panel, bands, 3D view, scale, size): a change of shape paints it whole.
+        let mut shape = 0xcbf2_9ce4_8422_2325u64;
+        for v in [target_key, self.sec_tab as u64, self.theme as u64, self.view3d as u64, self.panel.map_or(0, |p| p as u64 + 1), n_bands as u64] {
+            shape = (shape ^ v).wrapping_mul(0x0100_0000_01b3);
+        }
+        // Other changes repaint only the parts of the layer they change; the 3D view always paints it whole.
+        let patched = rebuild && !self.view3d && self.fast.layer_patch(shape, h, s, w, fh, &layer, &marks);
+        let painted = if rebuild && !patched { Some(self.canvas.frame(scale, |dl| dl.append(layer.clone())).pixels) } else { None };
+        if rebuild {
+            self.fast.keep_layer(shape, s, w, fh, layer, marks);
+        }
         let damage = self.damage.pending();
-        let frame = self.canvas.frame_damaged(scale, h, |dl| dl.append(layer), |dl| dl.append(live), damage);
+        let frame = self.fast.frame(h, scale, painted, live, damage);
         self.damage.clear();
+        self.own_scale = Some(openplugin::dri::goodlookindri::hardware::device_scale());
+        if self.own_scale != Some(drawn_scale) {
+            self.scale_changed = true;
+        }
         frame
     }
 
@@ -2031,7 +2226,7 @@ mod tests {
                             }
                             let mut s = Scene::new();
                             e.paint_layer(&mut s);
-                            e.paint_live(&mut s);
+                            e.paint_live(&mut s, 1.0);
                             let key = format!("bc={band_count}/sec={sec}/p={p:?}/3d={v3}");
                             let mut clips: Vec<(f32, f32, f32, f32)> = vec![];
                             let mut texts: Vec<(f32, f32, f32, f32, String, f32)> = vec![];
@@ -2281,4 +2476,272 @@ mod tests {
             std::fs::write(format!("{dir}/{name}-{scale:.0}x.ppm"), out).expect("write");
         }
     }
+
+    #[test]
+    fn resting_spectra_ignore_changing_dt() {
+        let shared = Arc::new(Shared::default());
+        let mut e = MultibandEditor::new(EditorHost::detached());
+        e.bind(Some(shared.clone() as EditorState));
+        let sr = 48_000.0f32;
+        let pre: Vec<f32> = (0..512).map(|i| 0.5 * (i as f32 * 0.05).sin()).collect();
+        let post = pre.clone();
+        shared.push_taps([&pre[..], &pre[..]], [&post[..], &post[..]]);
+        let dt0 = 1.0 / 30.0;
+        let mut rest = false;
+        for _ in 0..600 {
+            e.tick(dt0);
+            e.damage.clear();
+            if e.spec_fixed {
+                rest = true;
+                break;
+            }
+        }
+        assert!(rest, "spectra never reached rest");
+        let taps = e.taps.clone();
+        let [a, b, c, d] = &taps;
+        let mut full: [analyser::Spectrum; 2] =
+            std::array::from_fn(|_| analyser::Spectrum::new(MB_SPEC_SIZE, MB_SPEC_BINS, FREQ_MIN, FREQ_MAX));
+        full[0].update(a, Some(b), sr, 0.0);
+        full[1].update(c, Some(d), sr, 0.0);
+        for dt in [0.031f32, 0.036, 0.0, 0.1] {
+            e.tick(dt);
+            assert!(e.damage.pending().is_some_and(|r| r.is_empty()), "tick with dt {dt} reported damage at rest");
+            full[0].update(a, Some(b), sr, dt);
+            full[1].update(c, Some(d), sr, dt);
+            for i in 0..MB_SPEC_BINS {
+                assert_eq!(e.mb_spec[0].db[i].to_bits(), full[0].db[i].to_bits(), "L band {i} dt {dt}");
+                assert_eq!(e.mb_spec[1].db[i].to_bits(), full[1].db[i].to_bits(), "R band {i} dt {dt}");
+            }
+        }
+        // Binding another Shared with the same tap head and rate must read its samples, not the old ones.
+        let shared2 = Arc::new(Shared::default());
+        let pre2: Vec<f32> = (0..512).map(|i| 0.25 * (i as f32 * 0.21).cos()).collect();
+        let post2 = pre2.clone();
+        shared2.push_taps([&pre2[..], &pre2[..]], [&post2[..], &post2[..]]);
+        e.bind(Some(shared2.clone() as EditorState));
+        e.tick(dt0);
+        let taps2 = e.taps.clone();
+        let [a2, b2, c2, d2] = &taps2;
+        let before = full[0].db.clone();
+        full[0].update(a2, Some(b2), sr, dt0);
+        full[1].update(c2, Some(d2), sr, dt0);
+        assert!(before.iter().zip(&full[0].db).any(|(x, y)| x.to_bits() != y.to_bits()), "second Shared samples did not change the spectrum");
+        for i in 0..MB_SPEC_BINS {
+            assert_eq!(e.mb_spec[0].db[i].to_bits(), full[0].db[i].to_bits(), "bound L band {i}");
+            assert_eq!(e.mb_spec[1].db[i].to_bits(), full[1].db[i].to_bits(), "bound R band {i}");
+        }
+    }
+
+    #[test]
+    fn key_light_damages_when_editor_state_changes() {
+        let shared = Arc::new(Shared::default());
+        let mut a = MultibandEditor::new(EditorHost::detached());
+        let mut b = MultibandEditor::new(EditorHost::detached());
+        a.bind(Some(shared.clone() as EditorState));
+        b.bind(Some(shared.clone() as EditorState));
+        let dt = 1.0 / 30.0;
+        for _ in 0..2 {
+            a.tick(dt);
+            b.tick(dt);
+        }
+        let _ = a.render(1.0);
+        let _ = b.render(1.0);
+        for key in [true, false] {
+            shared.set_key_present(key);
+            let _ = a.render(1.0); // system repaint before the next tick
+            a.tick(dt);
+            assert!(
+                a.damage().is_none_or(|d| !d.is_empty()),
+                "key {key} change after render reported no damage"
+            );
+            b.tick(dt);
+            let fa = a.render(1.0).pixels.to_vec();
+            let fb = b.render(1.0).pixels.to_vec();
+            assert!(
+                fa == fb,
+                "frame after key {key} change differs from editor with no extra render"
+            );
+        }
+    }
+
+    fn border_test_rects() -> (Vec<(R, f32, f32)>, Vec<R>) {
+        let mut cells: Vec<(R, f32, f32)> = Vec::new();
+        let mut panels: Vec<R> = Vec::new();
+        let mut e = MultibandEditor::new(EditorHost::detached());
+        for sec in 0..5 {
+            if sec == 4 {
+                e.target = Target::Limiter;
+            } else {
+                e.target = Target::Band(0);
+                e.sec_tab = sec;
+            }
+            for p in panel_states(sec) {
+                e.panel = p;
+                e.build();
+                for c in &e.cells {
+                    let mut add = |r: R, rad: f32, w: f32| {
+                        if !cells.iter().any(|&(x, a, b)| x == r && a == rad && b == w) {
+                            cells.push((r, rad, w));
+                        }
+                    };
+                    match c.kind {
+                        Kind::Value => add(c.rect, 5.0, 1.0),
+                        Kind::Segmented | Kind::Dropdown => add(c.rect, 6.0, 1.0),
+                        Kind::Pill => {
+                            add(c.rect, c.rect.3 * 0.5, 1.0);
+                            add(c.rect, c.rect.3 * 0.5, 1.5);
+                        }
+                        Kind::Knob(size) => add(kit::knob_value_box(c, size), 5.0, 1.0),
+                        _ => {}
+                    }
+                }
+                if let Some(p) = p {
+                    let r = panel_rect(sec, p);
+                    if !panels.contains(&r) {
+                        panels.push(r);
+                    }
+                }
+            }
+        }
+        (cells, panels)
+    }
+
+    /// Both fast border forms against the original fill + stroke commands through the SDK canvas:
+    /// every cell and panel rectangle, colour pair, theme and scale, pixel for pixel.
+    #[test]
+    fn borders_match_fill_plus_stroke() {
+        use goodlookindri_shell::raster::Framebuffer;
+        const SCALES: [f32; 13] = [1.0, 1.5, 2.0, 2.0104167, 2.0416667, 2.25, 2.2916667, 2.35, 2.5, 2.7, 3.0, 3.3, 4.0];
+        let (cell_borders, panel_borders) = border_test_rects();
+        fn pairs(t: &Theme) -> Vec<(Color, Color)> {
+            vec![
+                (t.inset, t.border),
+                (t.inset, t.accent),
+                (t.panel, t.border),
+                (t.panel, t.accent),
+                (t.accent, t.accent),
+                (t.plot_bg, t.border),
+            ]
+        }
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|k| {
+                    let cell_borders = &cell_borders;
+                    let panel_borders = &panel_borders;
+                    scope.spawn(move || {
+                        let mut out = Vec::new();
+                        for (si, &scale) in SCALES.iter().enumerate() {
+                            if si % 4 != k {
+                                continue;
+                            }
+                            let w = (WIDTH as f32 * scale).ceil() as usize;
+                            let h = (HEIGHT as f32 * scale).ceil() as usize;
+                            let (mut fa, mut fb) = (Framebuffer::new(w, h), Framebuffer::new(w, h));
+                            let (mut cases, mut bad_n, mut bad) = (0usize, 0usize, Vec::new());
+                            let bbox = |r: R, width: f32| {
+                                let pad = (width * scale).max(1.0) * 0.5 + 2.0;
+                                let x0 = ((r.0 * scale - pad).floor().max(0.0) as usize).min(w);
+                                let y0 = ((r.1 * scale - pad).floor().max(0.0) as usize).min(h);
+                                let x1 = (((r.0 + r.2) * scale + pad).ceil().max(0.0) as usize).min(w);
+                                let y1 = (((r.1 + r.3) * scale + pad).ceil().max(0.0) as usize).min(h);
+                                (x0, y0, x1, y1)
+                            };
+                            for th in ThemeId::ALL {
+                                let t = theme(th);
+                                let pairs = pairs(t);
+                                for &(r, rad, width) in cell_borders.iter() {
+                                    let (x0, y0, x1, y1) = bbox(r, width);
+                                    for &(fill, border) in &pairs {
+                                        let mut old = Scene::new();
+                                        old.fill_round(rect(r), rad, fill, fill, true);
+                                        old.stroke_round(rect(r), rad, border, width);
+                                        let mut new = Scene::new();
+                                        append_panel_borders(&mut new, old.clone(), scale);
+                                        let bg = t.panel.0 & 0x00ff_ffff;
+                                        for y in y0..y1 {
+                                            let row = y * w;
+                                            for x in x0..x1 {
+                                                fa.pixels[row + x] = bg;
+                                                fb.pixels[row + x] = bg;
+                                            }
+                                        }
+                                        fa.replay(&old, scale);
+                                        fb.replay(&new, scale);
+                                        cases += 1;
+                                        let mut diff = None;
+                                        'px: for y in y0..y1 {
+                                            for x in x0..x1 {
+                                                let (a, b) = (fa.pixels[y * w + x], fb.pixels[y * w + x]);
+                                                if a != b {
+                                                    diff = Some((x, y, a, b));
+                                                    break 'px;
+                                                }
+                                            }
+                                        }
+                                        if let Some((x, y, a, b)) = diff {
+                                            bad_n += 1;
+                                            if bad.len() < 8 {
+                                                bad.push(format!("scale {scale} {} cell rect {r:?} radius {rad} width {width} fill {:08x} border {:08x}: pixel {x},{y} {a:06x} -> {b:06x}", th.name(), fill.0, border.0));
+                                            }
+                                        }
+                                    }
+                                }
+                                for &r in panel_borders.iter() {
+                                    let (x0, y0, x1, y1) = bbox(r, 1.0);
+                                    let mut old = Scene::new();
+                                    old.fill_rect(rect(r), t.panel, t.panel, true);
+                                    old.stroke_round(rect(r), 4.0, t.accent, 1.0);
+                                    let mut new = Scene::new();
+                                    panel_fill_border(&mut new, t, r, scale);
+                                    for y in y0..y1 {
+                                        let row = y * w;
+                                        for x in x0..x1 {
+                                            let px = ((x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca6b)) & 0x00ff_ffff;
+                                            fa.pixels[row + x] = px;
+                                            fb.pixels[row + x] = px;
+                                        }
+                                    }
+                                    fa.replay(&old, scale);
+                                    fb.replay(&new, scale);
+                                    cases += 1;
+                                    let mut diff = None;
+                                    'px: for y in y0..y1 {
+                                        for x in x0..x1 {
+                                            let (a, b) = (fa.pixels[y * w + x], fb.pixels[y * w + x]);
+                                            if a != b {
+                                                diff = Some((x, y, a, b));
+                                                break 'px;
+                                            }
+                                        }
+                                    }
+                                    if let Some((x, y, a, b)) = diff {
+                                        bad_n += 1;
+                                        if bad.len() < 8 {
+                                            bad.push(format!("scale {scale} {} panel rect {r:?}: pixel {x},{y} {a:06x} -> {b:06x}", th.name()));
+                                        }
+                                    }
+                                }
+                            }
+                            out.push((si, cases, bad_n, bad));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        let mut results = results;
+        results.sort_by_key(|x| x.0);
+        let (mut total, mut bad_n) = (0usize, 0usize);
+        let mut bad = Vec::new();
+        for (si, cases, n, b) in results {
+            println!("borders scale {}: {cases} cases, {n} differ", SCALES[si]);
+            total += cases;
+            bad_n += n;
+            bad.extend(b);
+        }
+        assert!(bad_n == 0, "{bad_n} of {total} border cases differ:\n{}", bad.join("\n"));
+    }
+
+
 }
