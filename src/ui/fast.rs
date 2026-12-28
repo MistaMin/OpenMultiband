@@ -17,10 +17,9 @@ const MAX_PIXEL_RECTS: usize = 6;
 const FULL_SHARE: f64 = 0.6;
 /// The layer's own limits: its native region painters make a changed rectangle cost its area, not a whole
 /// command, so more and larger rectangles can be patched before a whole paint is cheaper.
-/// LAYER_SHARE was measured on SDK 25de1de: a patch at this share is no slower than the whole canvas paint
-/// at scales 1 and 2.
+/// On SDK 25de1de a patch of half the layer takes about 0.7 of a whole canvas paint at scales 1 and 2.
 const MAX_LAYER_RECTS: usize = 32;
-const LAYER_SHARE: f64 = 0.3;
+const LAYER_SHARE: f64 = 0.5;
 /// Layer rectangles closer than this, in device pixels, are joined before painting.
 const LAYER_GAP: usize = 8;
 /// The clip around a damage rectangle reaches this far past it, in device pixels.
