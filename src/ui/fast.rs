@@ -17,8 +17,10 @@ const MAX_PIXEL_RECTS: usize = 6;
 const FULL_SHARE: f64 = 0.6;
 /// The layer's own limits: its native region painters make a changed rectangle cost its area, not a whole
 /// command, so more and larger rectangles can be patched before a whole paint is cheaper.
+/// LAYER_SHARE was measured on SDK 25de1de: a patch at this share is no slower than the whole canvas paint
+/// at scales 1 and 2.
 const MAX_LAYER_RECTS: usize = 32;
-const LAYER_SHARE: f64 = 0.8;
+const LAYER_SHARE: f64 = 0.3;
 /// Layer rectangles closer than this, in device pixels, are joined before painting.
 const LAYER_GAP: usize = 8;
 /// The clip around a damage rectangle reaches this far past it, in device pixels.
@@ -1928,6 +1930,122 @@ mod tests {
             assert!(n > 0, "native kind {k} changed no region in the test");
         }
         println!("region hits per kind: {hits:?}");
+    }
+
+    /// Layer rectangles join at the gap, not one pixel beyond, in chains; finish keeps the layer and
+    /// damage caps and share limits.
+    #[test]
+    fn join_near_and_finish_limits() {
+        let a = (0usize, 0usize, 10, 10);
+        let b = (14usize, 0usize, 24, 10);
+        let c = (28usize, 0usize, 38, 10);
+        let mut reached = vec![a, b];
+        join_near(&mut reached, 4);
+        assert_eq!(reached, vec![(0, 0, 24, 10)]);
+        let mut missed = vec![a, (15, 0, 25, 10)];
+        join_near(&mut missed, 4);
+        assert_eq!(missed.len(), 2);
+        let mut chain = vec![a, b, c];
+        join_near(&mut chain, 4);
+        assert_eq!(chain, vec![(0, 0, 38, 10)]);
+        let three = vec![(0, 0, 2, 2), (4, 0, 6, 2), (8, 0, 10, 2)];
+        assert!(finish(three, 10, 10, 2, 1.0).is_none());
+        let two = vec![(4, 0, 6, 2), (0, 0, 2, 2)];
+        assert_eq!(finish(two, 10, 10, 2, 1.0), Some(vec![(0, 0, 2, 2), (4, 0, 6, 2)]));
+        assert!(finish(vec![(0, 0, 6, 10)], 10, 10, 32, 0.5).is_none());
+        assert_eq!(finish(vec![(0, 0, 5, 10)], 10, 10, 32, 0.5), Some(vec![(0, 0, 5, 10)]));
+    }
+
+    /// A batched command, then each native kind over it, must equal `Framebuffer::replay`; a lone PopClip must
+    /// not pop the damage clip; a shadow keeps the SDK's least sigma.
+    #[test]
+    fn native_painters_flush_batches_and_guard_edges() {
+        use openplugin::dri::goodlookindri::scene::{Blend, Paint};
+        let (w, h) = (160usize, 120usize);
+        let start: Vec<u32> = (0..w * h).map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 8) & 0x00ff_ffff).collect();
+        let a = C(0xffaa_3311);
+        let b = C(0xff22_66cc);
+        let batch = Cmd::Fill {
+            shape: Shape::Round(Rect::new(8.0, 8.0, 50.0, 36.0), 0.0),
+            paint: Paint::Solid(a),
+            feather: 0.0,
+            blend: Blend::Over,
+        };
+        let rect = Rect::new(24.0, 18.0, 24.0, 16.0);
+        let ell = Rect::new(22.0, 14.0, 28.0, 24.0);
+        let tri = vec![Point::new(20.0, 20.0), Point::new(52.0, 24.0), Point::new(36.0, 38.0)];
+        let natives = [
+            ("open stroke", Cmd::StrokePoly { pts: vec![Point::new(18.0, 20.0), Point::new(54.0, 32.0)], color: b, width: 3.0, closed: false }),
+            ("fill rect solid", Cmd::FillRect { rect, top: b, bottom: b, vertical: false }),
+            ("fill round solid", Cmd::FillRoundRect { rect, radius: 5.0, top: b, bottom: b, vertical: false }),
+            ("stroke round", Cmd::StrokeRoundRect { rect: Rect::new(22.0, 16.0, 28.0, 20.0), radius: 5.0, color: b, width: 2.0 }),
+            ("fill ellipse", Cmd::FillEllipse { rect: ell, top: b, bottom: b, diagonal: false }),
+            ("fill ellipse grad", Cmd::FillEllipse { rect: ell, top: b, bottom: C(0x80ff_ff00), diagonal: true }),
+            ("stroke ellipse", Cmd::StrokeEllipse { rect: ell, color: b, width: 2.0 }),
+            ("fill rect grad", Cmd::FillRect { rect, top: b, bottom: C(0xff00_ff80), vertical: true }),
+            ("line", Cmd::Line { a: Point::new(18.0, 26.0), b: Point::new(54.0, 26.0), color: b, width: 4.0 }),
+            ("fill poly", Cmd::FillPoly { pts: tri.clone(), top: b, bottom: b, diagonal: false }),
+            ("closed stroke", Cmd::StrokePoly { pts: tri.clone(), color: b, width: 3.0, closed: true }),
+            ("stroke arc", Cmd::StrokeArc { center: Point::new(36.0, 26.0), radius: 12.0, from: 0.0, to: 4.0, color: b, width: 3.0 }),
+            ("shadow 0.05", Cmd::Shadow { shape: Shape::Ellipse(ell), sigma: 0.05, color: C(0x8000_0000) }),
+            ("shadow 0", Cmd::Shadow { shape: Shape::Round(rect, 4.0), sigma: 0.0, color: C(0x80ff_0000) }),
+        ];
+        for scale in [1.0f32, 2.0] {
+            for (name, native) in &natives {
+                let mut scene = Scene::new();
+                scene.cmds.push(batch.clone());
+                scene.cmds.push(native.clone());
+                let mut want = Framebuffer::new(w, h);
+                want.pixels.copy_from_slice(&start);
+                want.replay(&scene, scale);
+                let mut fast = Fast::new();
+                fast.fb = Framebuffer::new(w, h);
+                fast.xs = (0..w).map(|x| x as f32 + 0.5).collect();
+                fast.dd = vec![f32::MAX; w];
+                fast.fb.pixels.copy_from_slice(&start);
+                fast.run(&scene.cmds, scale, [0, w, 0, h], None);
+                assert!(fast.fb.pixels == want.pixels, "{name} at scale {scale}: differs after a batched command");
+            }
+        }
+        let mut scene = Scene::new();
+        scene.cmds.push(Cmd::PopClip);
+        scene.cmds.push(Cmd::Fill {
+            shape: Shape::Round(Rect::new(0.0, 0.0, 80.0, 60.0), 0.0),
+            paint: Paint::Solid(a),
+            feather: 0.0,
+            blend: Blend::Over,
+        });
+        let [x0, x1, y0, y1] = [20usize, 100, 15, 75];
+        let mut want = Framebuffer::new(w, h);
+        want.pixels.copy_from_slice(&start);
+        want.replay(&scene, 1.0);
+        let mut fast = Fast::new();
+        fast.fb = Framebuffer::new(w, h);
+        fast.xs = (0..w).map(|x| x as f32 + 0.5).collect();
+        fast.dd = vec![f32::MAX; w];
+        fast.fb.pixels.copy_from_slice(&start);
+        let mut ring = Vec::new();
+        for y in y0.saturating_sub(1)..(y1 + 1).min(h) {
+            for x in x0.saturating_sub(1)..(x1 + 1).min(w) {
+                if x < x0 || x >= x1 || y < y0 || y >= y1 {
+                    ring.push((y * w + x, start[y * w + x]));
+                }
+            }
+        }
+        fast.run(&scene.cmds, 1.0, [x0, x1, y0, y1], Some(&clip_cmd((x0, y0, x1, y1), 1.0)));
+        for (i, v) in ring {
+            fast.fb.pixels[i] = v;
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                    assert_eq!(fast.fb.pixels[i], want.pixels[i], "lone PopClip inside ({x},{y})");
+                } else {
+                    assert_eq!(fast.fb.pixels[i], start[i], "lone PopClip changed outside ({x},{y})");
+                }
+            }
+        }
     }
 
     /// The layer's clear colour is the background `SceneCanvas` clears to: an empty frame is all of it.
