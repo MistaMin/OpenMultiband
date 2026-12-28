@@ -15,6 +15,12 @@ use std::sync::Mutex;
 /// full repaint is cheaper.
 const MAX_PIXEL_RECTS: usize = 6;
 const FULL_SHARE: f64 = 0.6;
+/// The layer's own limits: its native region painters make a changed rectangle cost its area, not a whole
+/// command, so more and larger rectangles can be patched before a whole paint is cheaper.
+const MAX_LAYER_RECTS: usize = 32;
+const LAYER_SHARE: f64 = 0.8;
+/// Layer rectangles closer than this, in device pixels, are joined before painting.
+const LAYER_GAP: usize = 8;
 /// The clip around a damage rectangle reaches this far past it, in device pixels.
 const CLIP_SLACK: f32 = 0.01;
 /// The most pixels a frame may have.
@@ -152,7 +158,8 @@ impl Fast {
             }
             part_changes(&old[o0..o1], &new[n0..n1], scale, w, h, &mut out)?;
         }
-        finish(out, w, h, FULL_SHARE)
+        join_near(&mut out, LAYER_GAP);
+        finish(out, w, h, MAX_LAYER_RECTS, LAYER_SHARE)
     }
 
     /// Repaints `rects` of the layer in `still` from `scene`: each rectangle starts from the clear colour and gets the
@@ -908,7 +915,7 @@ fn pixel_rects(
         }
         merge(&mut out, (x0, y0, x1, y1));
     }
-    finish(out, width, height, FULL_SHARE)
+    finish(out, width, height, MAX_PIXEL_RECTS, FULL_SHARE)
 }
 
 /// Adds to `out` the pixel rectangles where the command lists `a` and `b` paint differently. The commands alike at
@@ -940,11 +947,36 @@ fn merge(out: &mut Vec<PixelRect>, mut r: PixelRect) {
     out.push(r);
 }
 
-/// `out` as a frame repaints it: `None` when there are more than `MAX_PIXEL_RECTS` of them, or they cover more than
+/// Joins rectangles that touch or are within `gap` device pixels of each other.
+fn join_near(out: &mut Vec<PixelRect>, gap: usize) {
+    loop {
+        let mut joined = false;
+        'scan: for i in 0..out.len() {
+            for j in i + 1..out.len() {
+                let (a, b) = (out[i], out[j]);
+                if a.0 <= b.2.saturating_add(gap)
+                    && b.0 <= a.2.saturating_add(gap)
+                    && a.1 <= b.3.saturating_add(gap)
+                    && b.1 <= a.3.saturating_add(gap)
+                {
+                    out[i] = (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
+                    out.swap_remove(j);
+                    joined = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !joined {
+            break;
+        }
+    }
+}
+
+/// `out` as a frame repaints it: `None` when there are more than `max_rects` of them, or they cover more than
 /// `share` of the frame (a full repaint is cheaper). Otherwise sorted, so the same damage always paints the same way.
-fn finish(mut out: Vec<PixelRect>, width: usize, height: usize, share: f64) -> Option<Vec<PixelRect>> {
+fn finish(mut out: Vec<PixelRect>, width: usize, height: usize, max_rects: usize, share: f64) -> Option<Vec<PixelRect>> {
     let area: usize = out.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
-    if out.len() > MAX_PIXEL_RECTS || area as f64 > share * (width * height) as f64 {
+    if out.len() > max_rects || area as f64 > share * (width * height) as f64 {
         return None;
     }
     out.sort_unstable();
