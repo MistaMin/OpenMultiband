@@ -62,6 +62,14 @@ fn a_resting_window_follows_the_device_scale_another_window_sets() {
         set_device_scale(2.0);
         turn(&mut *a, 0.2, 1.0);
         let row = a.render(1.0).pixels.to_vec();
-        assert!(row == if in_3d { own } else { other }, "3D {in_3d}: after a row");
+        let on_a_row = if in_3d { own } else { other };
+        assert!(row == on_a_row, "3D {in_3d}: after a row");
+
+        // So does a row whose frame still waits when the next tick changes nothing.
+        a.bind(p.editor_state());
+        a.tick(0.2);
+        a.tick(0.0);
+        set_device_scale(2.0);
+        assert!(a.render(1.0).pixels == on_a_row, "3D {in_3d}: a waiting row was dropped");
     }
 }

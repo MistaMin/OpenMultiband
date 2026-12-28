@@ -1606,8 +1606,9 @@ impl Editor for MultibandEditor {
         changed |= key_now != self.key_on;
         self.key_on = key_now;
         if !changed {
-            if self.view3d {
-                self.terrain_img.row_due = false; // the last frame is already the one this row would draw
+            // With no frame waiting, the last frame is already the one this row would draw.
+            if self.view3d && self.damage.pending().is_some_and(<[DamageRect]>::is_empty) {
+                self.terrain_img.row_due = false;
             }
             return;
         }
