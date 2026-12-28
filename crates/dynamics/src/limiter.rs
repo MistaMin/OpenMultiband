@@ -25,7 +25,7 @@
 
 use olm_api::{Kind, Meters, Module, ParamDesc};
 
-use crate::detector::GainFollower;
+use crate::detector::{BlockMax, GainFollower};
 use crate::auto::AutoTime;
 use crate::parts::{one_pole, BoxAvg, SlideMax};
 use crate::{clean, db_to_lin, lin_to_db, view, FLOOR_DB};
@@ -110,99 +110,6 @@ impl Memo {
     }
 }
 
-/// Maximum of the last `window` values (van Herk), for the fixed windows here. Ties go to the
-/// newest value, as `SlideMax` does, so `-0.0` and `0.0` keep their bits. A NaN would break
-/// the order; after one, the same `SlideMax` runs on the raw history so the bits match.
-#[derive(Default)]
-struct HoldMax {
-    b: Vec<f64>,
-    ring: Vec<f64>,
-    pos: usize,
-    n: u64,
-    w: usize,
-    k: usize,
-    pre: f64,
-    slow: bool,
-    slow_max: SlideMax,
-    stagger: bool,
-}
-
-impl HoldMax {
-    fn alloc(&mut self, len: usize) {
-        let cap = len.max(4).next_power_of_two();
-        self.b = vec![f64::NEG_INFINITY; cap + 1];
-        self.ring = vec![0.0; cap];
-        self.slow_max.alloc(len);
-        self.clear();
-    }
-
-    fn clear(&mut self) {
-        self.b.fill(f64::NEG_INFINITY);
-        self.pos = 0;
-        self.n = 0;
-        self.w = 0;
-        self.k = 0;
-        self.pre = f64::NEG_INFINITY;
-        self.slow = false;
-        self.slow_max.clear();
-    }
-
-    #[inline(always)]
-    fn push(&mut self, v: f64, window: usize) -> f64 {
-        if self.b.is_empty() || window <= 1 {
-            return v;
-        }
-        if self.slow {
-            return self.slow_max.push(v, window);
-        }
-        let mask = self.ring.len() - 1;
-        self.ring[self.pos & mask] = v;
-        self.pos = (self.pos + 1) & mask;
-        self.n += 1;
-        if v.is_nan() {
-            self.slow = true;
-            let m = self.n.min(self.w.max(window) as u64) as usize;
-            self.slow_max.clear();
-            let mut last = 0.0;
-            for j in 0..m {
-                let idx = (self.pos + mask + 1 - m + j) & mask;
-                last = self.slow_max.push(self.ring[idx], window);
-            }
-            return last;
-        }
-        if window != self.w {
-            // The window only changes with the sample rate, which clears this first.
-            self.w = window.min(self.b.len() - 2).max(1);
-            self.k = if self.stagger { self.w / 2 } else { 0 };
-            self.pre = f64::NEG_INFINITY;
-            self.b.fill(f64::NEG_INFINITY);
-        }
-        let k = self.k;
-        let pre = if v >= self.pre { v } else { self.pre };
-        let old = self.b[k + 1];
-        self.b[k] = v;
-        self.k = k + 1;
-        self.pre = pre;
-        if self.k == self.w {
-            self.turn();
-        }
-        if old > pre { old } else { pre }
-    }
-
-    #[inline(never)]
-    fn turn(&mut self) {
-        let mut m = f64::NEG_INFINITY;
-        for v in self.b[..self.w].iter_mut().rev() {
-            if *v > m {
-                m = *v;
-            }
-            *v = m;
-        }
-        self.k = 0;
-        self.pre = f64::NEG_INFINITY;
-    }
-}
-
 pub struct Limiter {
     v: [f32; ix::COUNT],
     sr: f64,
@@ -222,13 +129,14 @@ pub struct Limiter {
     hold: [SlideMax; 2],
     lp: [f64; 2],
     a_lp: f64,
-    lo_max: HoldMax,
-    pk_max: HoldMax,
+    // window maxima (BlockMax: a few values walked a push, see detector.rs)
+    lo_max: BlockMax,
+    pk_max: BlockMax,
     w_share: usize,
     share: f64,
     k_share: f64,
     crest_ms: BoxAvg,
-    crest_pk: HoldMax,
+    crest_pk: BlockMax,
     w_crest: usize,
     crest_db: f64,
     auto_rel: f64,
@@ -257,13 +165,13 @@ impl Default for Limiter {
             hold: Default::default(),
             lp: [0.0; 2],
             a_lp: 0.0,
-            lo_max: HoldMax::default(),
-            pk_max: HoldMax { stagger: true, ..HoldMax::default() },
+            lo_max: BlockMax::default(),
+            pk_max: BlockMax::default(),
             w_share: 1,
             share: 0.0,
             k_share: 1.0,
             crest_ms: BoxAvg::default(),
-            crest_pk: HoldMax::default(),
+            crest_pk: BlockMax::default(),
             w_crest: 1,
             crest_db: 12.0,
             auto_rel: 1.0,
@@ -467,34 +375,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hold_max_matches_the_queue_bits() {
+    fn block_max_matches_the_queue_bits() {
         let mut seed = 1u32;
         let mut rnd = || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 8) as f64 / (1u32 << 24) as f64 * 2.0 - 1.0
         };
-        for stagger in [false, true] {
-            for w in [2usize, 24, 49, 1440] {
-                let (mut h, mut s) = (HoldMax { stagger, ..HoldMax::default() }, SlideMax::default());
-                h.alloc(w + 4);
-                s.alloc(w + 4);
-                for i in 0..5000 {
-                    let v = match i % 97 {
-                        0 => 0.0,
-                        1 => -0.0,
-                        2 => f64::INFINITY,
-                        3 => f64::NEG_INFINITY,
-                        4 => f64::NAN,
-                        _ => rnd(),
-                    };
-                    assert_eq!(h.push(v, w).to_bits(), s.push(v, w).to_bits(), "w {w} stagger {stagger} i {i}");
-                }
-                h.clear();
-                s.clear();
-                for i in 0..2 * w + 5 {
-                    let v = rnd();
-                    assert_eq!(h.push(v, w).to_bits(), s.push(v, w).to_bits(), "after clear w {w} stagger {stagger} i {i}");
-                }
+        for w in [2usize, 24, 49, 1440] {
+            let (mut h, mut s) = (BlockMax::default(), SlideMax::default());
+            h.alloc(w + 4);
+            s.alloc(w + 4);
+            for i in 0..5000 {
+                let v = match i % 97 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => f64::INFINITY,
+                    3 => f64::NEG_INFINITY,
+                    4 => f64::NAN,
+                    _ => rnd(),
+                };
+                assert_eq!(h.push(v, w).to_bits(), s.push(v, w).to_bits(), "w {w} i {i}");
+            }
+            h.clear();
+            s.clear();
+            for i in 0..2 * w + 5 {
+                let v = rnd();
+                assert_eq!(h.push(v, w).to_bits(), s.push(v, w).to_bits(), "after clear w {w} i {i}");
             }
         }
     }
