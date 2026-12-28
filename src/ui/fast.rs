@@ -15,10 +15,10 @@ use std::sync::Mutex;
 /// full repaint is cheaper.
 const MAX_PIXEL_RECTS: usize = 6;
 const FULL_SHARE: f64 = 0.6;
-/// The share of the layer above which a whole paint is cheaper than a patch: on SDK 25de1de one rectangle of half the
-/// layer takes about 0.7 of a whole canvas paint at scales 1 and 2. From 11 rectangles on a patch costs more than that
-/// paint at scale 2, so the layer keeps `MAX_PIXEL_RECTS`.
-const LAYER_SHARE: f64 = 0.5;
+/// The share of the layer above which a whole paint can be cheaper than a patch: on SDK 25de1de one rectangle of 0.3 of
+/// the layer takes up to 0.82 of a whole canvas paint at scales 1 and 2, one of 0.4 up to 1.15. From 11 rectangles on a
+/// patch costs more than that paint at scale 2, so the layer keeps `MAX_PIXEL_RECTS`.
+const LAYER_SHARE: f64 = 0.3;
 /// Layer rectangles closer than this, in device pixels, are joined before painting.
 const LAYER_GAP: usize = 8;
 /// The clip around a damage rectangle reaches this far past it, in device pixels.
