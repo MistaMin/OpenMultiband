@@ -258,6 +258,14 @@ impl Delay {
         if n == 0 || d == 0 {
             return;
         }
+        if x.len() <= 8 {
+            // Short blocks: the copy below costs more than a plain loop.
+            for v in x {
+                self.buf[self.pos] = *v;
+                self.pos = if self.pos + 1 == n { 0 } else { self.pos + 1 };
+            }
+            return;
+        }
         while !x.is_empty() {
             let m = x.len().min(n - self.pos);
             self.buf[self.pos..self.pos + m].copy_from_slice(&x[..m]);
@@ -279,7 +287,7 @@ impl Delay {
             self.feed(x, 1);
             return;
         }
-        if x.len() <= 8 {
+        if x.len() <= 16 {
             // Short blocks: the copies below cost more than a plain loop.
             for v in x.iter_mut() {
                 let r = if self.pos >= d { self.pos - d } else { self.pos + n - d };
@@ -289,7 +297,7 @@ impl Delay {
             }
             return;
         }
-        let mut tmp = [0.0f32; 256];
+        let mut tmp = [0.0f32; 64];
         let mut i = 0;
         while i < x.len() {
             let w = (self.pos + i) % n;
@@ -305,9 +313,27 @@ impl Delay {
     }
 }
 
+// max(m, |x|) over a block: order does not matter for a maximum, so lanes give the same bits.
+#[inline]
+fn peak(m: f32, x: &[f32]) -> f32 {
+    if x.len() < 8 {
+        return x.iter().fold(m, |m, v| m.max(v.abs()));
+    }
+    let mut lanes = [m; 8];
+    let (chunks, rest) = x.as_chunks::<8>();
+    for c in chunks {
+        for (l, v) in lanes.iter_mut().zip(c) {
+            let v = v.abs();
+            *l = if v > *l { v } else { *l };
+        }
+    }
+    let rest = rest.iter().fold(m, |m, v| m.max(v.abs()));
+    lanes.iter().fold(rest, |m, v| m.max(*v))
+}
+
 #[cfg(test)]
 mod delay_block_tests {
-    use super::Delay;
+    use super::{peak, Delay};
 
     /// The per-sample ring that `feed` and `run` replace.
     fn push(d: &mut Delay, x: f32, lat: usize) -> f32 {
@@ -338,8 +364,9 @@ mod delay_block_tests {
                 want.alloc(len);
                 run.alloc(len);
                 feed.alloc(len);
-                for _ in 0..40 {
-                    let m = (rnd() % 300) as usize;
+                for turn in 0..40 {
+                    // Every other block ends beside a border of the short paths, so they are crossed both ways.
+                    let m = if turn % 2 == 0 { rnd() % 300 } else { [1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65][rnd() as usize % 13] } as usize;
                     let xs: Vec<f32> = (0..m).map(|_| (rnd() % 2001) as f32 - 1000.0).collect();
                     let expect: Vec<f32> = xs.iter().map(|&x| push(&mut want, x, lat)).collect();
                     let mut got = xs.clone();
@@ -349,6 +376,21 @@ mod delay_block_tests {
                     assert_eq!((bits(&run.buf), run.pos), (bits(&want.buf), want.pos), "run state: len {len} lat {lat}");
                     assert_eq!((bits(&feed.buf), feed.pos), (bits(&want.buf), want.pos), "feed state: len {len} lat {lat}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn block_peak_matches_per_sample_peak() {
+        let mut seed = 1u32;
+        for m in [0.0f32, 500.0] {
+            for len in (0..70).chain(0..70).chain([300, 1, 7, 8, 9]) {
+                let xs: Vec<f32> = (0..len).map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((seed >> 8) % 2001) as f32 - 1000.0
+                }).collect();
+                let want = xs.iter().fold(m, |m, x| m.max(x.abs()));
+                assert_eq!(peak(m, &xs).to_bits(), want.to_bits(), "len {len} from {m}");
             }
         }
     }
@@ -611,25 +653,11 @@ impl OpenMultiband {
 
     fn run(&mut self, left: &mut [f32], right: &mut [f32], key: Option<[&[f32]; 2]>) {
         // A smoothed value that has stopped: one more step gives back the same bits.
+        // At 1 or 2 samples asking costs more than the per-sample loop, hence `n > 2` at each use.
         #[inline]
         fn still(v: f32, target: f32, k: f32) -> bool {
             (v + (target - v) * k).to_bits() == v.to_bits()
         }
-        // max(m, |x|) over a block: order does not matter for a maximum, so lanes give the same bits.
-        #[inline]
-        fn peak(m: f32, x: &[f32]) -> f32 {
-            let mut lanes = [m; 8];
-            let (chunks, rest) = x.as_chunks::<8>();
-            for c in chunks {
-                for (l, v) in lanes.iter_mut().zip(c) {
-                    let v = v.abs();
-                    *l = if v > *l { v } else { *l };
-                }
-            }
-            let rest = rest.iter().fold(m, |m, v| m.max(v.abs()));
-            lanes.iter().fold(rest, |m, v| m.max(*v))
-        }
-
         let n = left.len();
         if self.dip <= 0.0 && self.topology_pending() {
             self.apply_topology();
@@ -643,7 +671,7 @@ impl OpenMultiband {
         self.autogain.feed_raw(left, right);
 
         let mut peak_in = [0.0f32; 2];
-        if still(self.in_gain, self.in_gain_target, self.smooth) {
+        if n > 2 && still(self.in_gain, self.in_gain_target, self.smooth) {
             let g = self.in_gain;
             for v in left.iter_mut().chain(right.iter_mut()) {
                 *v *= g;
@@ -785,7 +813,8 @@ impl OpenMultiband {
             }
 
             let mut band_peak = 0.0f32;
-            let plain = !skip_chain
+            let plain = n > 2
+                && !skip_chain
                 && band.bypass_fade == 0.0
                 && byp_target == 0.0
                 && still(band.gain, band.gain_target, smooth)
@@ -887,7 +916,7 @@ impl OpenMultiband {
         let delta_to = if self.delta { 1.0 } else { 0.0 };
 
         // Apply Output Gain & Zero-Latency/Topology Dip; feed AutoGain before Delta.
-        if self.dip == dip_to && still(self.out_gain, self.out_gain_target, smooth) {
+        if n > 2 && self.dip == dip_to && still(self.out_gain, self.out_gain_target, smooth) {
             let g = self.out_gain * self.dip;
             for v in left.iter_mut().chain(right.iter_mut()) {
                 *v *= g;
