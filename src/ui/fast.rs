@@ -15,10 +15,9 @@ use std::sync::Mutex;
 /// full repaint is cheaper.
 const MAX_PIXEL_RECTS: usize = 6;
 const FULL_SHARE: f64 = 0.6;
-/// The layer's own limits: its native region painters make a changed rectangle cost its area, not a whole
-/// command, so more and larger rectangles can be patched before a whole paint is cheaper.
-/// On SDK 25de1de a patch of half the layer takes about 0.7 of a whole canvas paint at scales 1 and 2.
-const MAX_LAYER_RECTS: usize = 32;
+/// The share of the layer above which a whole paint is cheaper than a patch: on SDK 25de1de one rectangle of half the
+/// layer takes about 0.7 of a whole canvas paint at scales 1 and 2. From 11 rectangles on a patch costs more than that
+/// paint at scale 2, so the layer keeps `MAX_PIXEL_RECTS`.
 const LAYER_SHARE: f64 = 0.5;
 /// Layer rectangles closer than this, in device pixels, are joined before painting.
 const LAYER_GAP: usize = 8;
@@ -160,7 +159,7 @@ impl Fast {
             part_changes(&old[o0..o1], &new[n0..n1], scale, w, h, &mut out)?;
         }
         join_near(&mut out, LAYER_GAP);
-        finish(out, w, h, MAX_LAYER_RECTS, LAYER_SHARE)
+        finish(out, w, h, MAX_PIXEL_RECTS, LAYER_SHARE)
     }
 
     /// Repaints `rects` of the layer in `still` from `scene`: each rectangle starts from the clear colour and gets the
