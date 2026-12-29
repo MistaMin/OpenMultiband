@@ -2,7 +2,13 @@
 
 ## Unreleased
 
-- Builds against OpenPluginSDK 25de1de. The sound, the parameters and saved sessions are unchanged.
+- Builds against OpenPluginSDK 5fd88a8. The sound, the parameters and saved sessions are unchanged, except as listed below.
+- VST3: a value sent at the first sample of playback or a render is in place from that sample, where the first
+  moments could run on the previous value.
+- An offline render no longer lets a block through unprocessed when the host saves in a loop on a busy machine.
+- Linux: the editor opens at the right size on high-resolution screens, following the host's scale.
+- Linux LV2: the editor shows its meters in REAPER, which gives the engine handle only to an editor that requires it.
+- Windows: a tooltip hides when the wheel or a key changes the value, and the next one shows the new value.
 - VST3: an offline render starts on the session's settings, where the first moments could run on the defaults, and no
   raw input gets into a render.
 - CLAP: automating Zero Latency or Look-Ahead no longer lets raw input into a render. In an offline render the host

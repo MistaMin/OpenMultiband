@@ -15,9 +15,10 @@ use std::sync::Mutex;
 /// full repaint is cheaper.
 const MAX_PIXEL_RECTS: usize = 6;
 const FULL_SHARE: f64 = 0.6;
-/// The share of the layer above which a whole paint can be cheaper than a patch: on SDK 25de1de one rectangle of 0.3 of
-/// the layer takes up to 0.82 of a whole canvas paint at scales 1 and 2, one of 0.4 up to 1.15. From 11 rectangles on a
-/// patch costs more than that paint at scale 2, so the layer keeps `MAX_PIXEL_RECTS`.
+/// The share of the layer above which a whole paint can be cheaper than a patch: on SDK 5fd88a8 real editor patches
+/// took 0.01 to 0.92 of a whole paint at scales 1 and 2; with five or more large knobs moving at once up to 2.5, as
+/// long as before. Six or more rectangles over 0.3 of the layer took 1.78 to 3.55 of a whole paint, so the layer keeps
+/// `MAX_PIXEL_RECTS`.
 const LAYER_SHARE: f64 = 0.3;
 /// Layer rectangles closer than this, in device pixels, are joined before painting.
 const LAYER_GAP: usize = 8;
@@ -1163,7 +1164,7 @@ fn finite_shape(shape: Shape) -> bool {
     }
 }
 
-/// The SDK's private `Fill` (raster.rs:26-45), copied exactly.
+/// The SDK's private `Fill` (raster.rs:32-52), copied exactly; its `diagonal_run` is not mirrored here.
 enum Fill {
     Solid(Color),
     Grad { top: Color, bottom: Color, vertical: bool, bx: f32, by: f32, inv_v: f32, inv_d: f32 },
@@ -1187,7 +1188,7 @@ impl Fill {
     }
 }
 
-/// A `Shape` in device pixels: the SDK's `Sdf` (raster.rs:91-104), copied exactly.
+/// A `Shape` in device pixels, with the same arithmetic as the SDK's `Sdf` (raster.rs:249-272, 296-298); the SDK's row passes are not mirrored here.
 #[derive(Clone, Copy)]
 struct Sdf {
     ellipse: bool,
@@ -1225,7 +1226,7 @@ impl Sdf {
     }
 }
 
-/// SDK raster.rs:47, copied exactly.
+/// SDK raster.rs:76, copied exactly.
 fn sd_round(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let r = r.min(hx).min(hy).max(0.0);
     let qx = (px - cx).abs() - (hx - r);
@@ -1234,14 +1235,14 @@ fn sd_round(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
 }
 
-/// SDK raster.rs:55, copied exactly.
+/// SDK raster.rs:84, copied exactly.
 fn sd_ellipse(px: f32, py: f32, cx: f32, cy: f32, a: f32, b: f32) -> f32 {
     let (a, b) = (a.max(1e-3), b.max(1e-3));
     let (dx, dy) = ((px - cx) / a, (py - cy) / b);
     ((dx * dx + dy * dy).sqrt() - 1.0) * a.min(b)
 }
 
-/// SDK raster.rs:61, copied exactly.
+/// The SDK's `seg_dist` arithmetic (raster.rs:90-98); a point segment divides by 1 there, where this returns t = 0 (the same for finite points).
 fn seg_dist(px: f32, py: f32, a: Point, b: Point) -> f32 {
     let (vx, vy) = (b.x - a.x, b.y - a.y);
     let (wx, wy) = (px - a.x, py - a.y);
@@ -1251,7 +1252,7 @@ fn seg_dist(px: f32, py: f32, a: Point, b: Point) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// SDK raster.rs:70, copied exactly.
+/// SDK raster.rs:100, copied exactly.
 fn poly_dist(pts: &[Point], closed: bool, px: f32, py: f32) -> f32 {
     let n = pts.len();
     let mut d = f32::MAX;
@@ -1262,7 +1263,7 @@ fn poly_dist(pts: &[Point], closed: bool, px: f32, py: f32) -> f32 {
     d
 }
 
-/// SDK raster.rs:78, copied exactly.
+/// The SDK's `poly_signed` test and distance (raster.rs:110-125), the same arithmetic.
 fn poly_signed(pts: &[Point], px: f32, py: f32) -> f32 {
     let n = pts.len();
     let mut inside = false;
@@ -1278,7 +1279,7 @@ fn poly_signed(pts: &[Point], px: f32, py: f32) -> f32 {
     if inside { -d } else { d }
 }
 
-/// SDK raster.rs:150, copied exactly.
+/// The SDK's `erfc` formula (raster.rs:550-560).
 fn erfc(x: f32) -> f32 {
     let z = x.abs();
     let p = 1.0 + z * (0.278393 + z * (0.230389 + z * (0.000972 + z * 0.078108)));
@@ -1287,7 +1288,7 @@ fn erfc(x: f32) -> f32 {
     if x >= 0.0 { r } else { 2.0 - r }
 }
 
-/// The SDK's `Framebuffer::draw` (raster.rs:346-360) over `span` only; no scene clip is active.
+/// The SDK's `Framebuffer::draw` (raster.rs:1722-1735) over `span` only; no scene clip is active.
 fn draw_pixels<D: Fn(f32, f32) -> f32>(pixels: &mut [u32], width: usize, span: [usize; 4], dist: D, fill: &Fill) {
     let [x0, x1, y0, y1] = span;
     for y in y0..y1 {
@@ -1304,7 +1305,7 @@ fn draw_pixels<D: Fn(f32, f32) -> f32>(pixels: &mut [u32], width: usize, span: [
     }
 }
 
-/// The SDK's `Framebuffer::shade` (raster.rs:303-316) over `span` only, with clip coverage 1.
+/// The SDK's `Framebuffer::shade` (raster.rs:896-908) over `span` only, with clip coverage 1.
 fn shade_pixels<F: FnMut(&mut u32, f32, f32, f32)>(pixels: &mut [u32], width: usize, span: [usize; 4], mut f: F) {
     let [x0, x1, y0, y1] = span;
     for y in y0..y1 {
@@ -1316,7 +1317,7 @@ fn shade_pixels<F: FnMut(&mut u32, f32, f32, f32)>(pixels: &mut [u32], width: us
     }
 }
 
-/// Source-over of `col` at `cov`: the SDK's `blend` (raster.rs:374-380).
+/// Source-over of `col` at `cov`: the SDK's `blend` (raster.rs:1764-1772).
 #[inline(always)]
 fn blend_col(dst: &mut u32, col: Color, cov: f32) {
     let a = col.alpha_f() * cov;
@@ -1329,7 +1330,7 @@ fn blend_col(dst: &mut u32, col: Color, cov: f32) {
         | channel(col.b() as f32, v & 255, a);
 }
 
-/// Multiplies the pixel toward `col`: the SDK's `darken` (raster.rs:402-408).
+/// Multiplies the pixel toward `col`: the SDK's `darken` (raster.rs:2011-2013, 2041-2050).
 #[inline(always)]
 fn darken(dst: &mut u32, col: Color, cov: f32) {
     let a = col.alpha_f() * cov;
