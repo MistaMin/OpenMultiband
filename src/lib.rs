@@ -1184,6 +1184,10 @@ impl OpenMultiband {
             }
             self.start_transition();
         }
+        // A newer wanted topology restarts a switch that is still warming: the heard chain has not changed yet.
+        if matches!(self.trans, Some(t) if t.stage == Stage::Warm && t.target != self.want()) && self.topology_pending() {
+            self.start_transition();
+        }
         let Some(mut t) = self.trans else { return };
         loop {
             match t.stage {
@@ -1192,6 +1196,10 @@ impl OpenMultiband {
                         // Back on the heard topology: nothing to build.
                         self.trans = None;
                         return;
+                    }
+                    if t.target != self.want() {
+                        t.target = self.want();
+                        t.built = 0;
                     }
                     // Setup is paid for by the audio it runs beside: one band, or the finishing step, per 64 samples.
                     let mut steps = (room / 64).max(1);
