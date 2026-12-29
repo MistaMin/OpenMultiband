@@ -401,11 +401,13 @@ struct Section {
     on: bool,
     fade: f32,
     dry: [Delay; 2],
+    /// External key, delayed by this section's latency, so the sections after it get it in step with their audio.
+    key: [Delay; 2],
 }
 
 impl Section {
     fn new(module: Box<dyn Module>) -> Self {
-        Self { module, on: false, fade: 0.0, dry: Default::default() }
+        Self { module, on: false, fade: 0.0, dry: Default::default(), key: Default::default() }
     }
 }
 
@@ -469,6 +471,7 @@ pub struct OpenMultiband {
     band_dry_l: Vec<f32>,
     band_dry_r: Vec<f32>,
     sec_dry: [Vec<f32>; 2],
+    sec_key: [Vec<f32>; 2],
     ref_raw: [Vec<f32>; 2],
     pre: [Vec<f32>; 2],
     pre_delay: [Delay; 2],
@@ -556,6 +559,7 @@ impl Default for OpenMultiband {
             band_dry_l: Vec::new(),
             band_dry_r: Vec::new(),
             sec_dry: Default::default(),
+            sec_key: Default::default(),
             ref_raw: Default::default(),
             pre: Default::default(),
             pre_delay: Default::default(),
@@ -636,6 +640,8 @@ impl OpenMultiband {
                 s.module.reset();
                 s.dry[0].clear();
                 s.dry[1].clear();
+                s.key[0].clear();
+                s.key[1].clear();
             }
             b.align[0].clear();
             b.align[1].clear();
@@ -752,12 +758,21 @@ impl OpenMultiband {
                     band.align[0].clear();
                     band.align[1].clear();
                 }
+                // The key starts each band in step with its audio; each section then delays it by its latency, as the audio.
+                if let Some([kl, kr]) = key {
+                    self.sec_key[0][..n].copy_from_slice(kl);
+                    self.sec_key[1][..n].copy_from_slice(kr);
+                }
                 for si in BAND_CHAIN {
                     let s = &mut band.sections[si];
                     let lat = s.module.latency();
                     if !s.on && s.fade <= 0.0 {
                         s.dry[0].run(bl, lat);
                         s.dry[1].run(br, lat);
+                        if key.is_some() {
+                            s.key[0].run(&mut self.sec_key[0][..n], lat);
+                            s.key[1].run(&mut self.sec_key[1][..n], lat);
+                        }
                         self.shared.band_section(b, si, [0.0; 2], [-200.0; 2], false);
                         continue;
                     }
@@ -767,8 +782,12 @@ impl OpenMultiband {
                     self.sec_dry[0][..n].copy_from_slice(bl);
                     self.sec_dry[1][..n].copy_from_slice(br);
                     match key {
-                        Some([kl, kr]) => s.module.process_keyed(bl, br, kl, kr),
+                        Some(_) => s.module.process_keyed(bl, br, &self.sec_key[0][..n], &self.sec_key[1][..n]),
                         None => s.module.process_keyed(bl, br, &self.sec_dry[0][..n], &self.sec_dry[1][..n]),
+                    }
+                    if key.is_some() {
+                        s.key[0].run(&mut self.sec_key[0][..n], lat);
+                        s.key[1].run(&mut self.sec_key[1][..n], lat);
                     }
                     let target = if s.on { 1.0 } else { 0.0 };
                     if target == 1.0 && s.fade == 1.0 {
@@ -993,6 +1012,8 @@ impl Plugin for OpenMultiband {
                 s.module.prepare(self.sample_rate, self.max_block);
                 s.dry[0].alloc(dry_len);
                 s.dry[1].alloc(dry_len);
+                s.key[0].alloc(dry_len);
+                s.key[1].alloc(dry_len);
                 s.fade = if s.on { 1.0 } else { 0.0 };
             }
             b.align[0].alloc(dry_len);
@@ -1014,6 +1035,7 @@ impl Plugin for OpenMultiband {
         self.band_dry_l = vec![0.0; self.max_block];
         self.band_dry_r = vec![0.0; self.max_block];
         self.sec_dry = [vec![0.0; self.max_block], vec![0.0; self.max_block]];
+        self.sec_key = [vec![0.0; self.max_block], vec![0.0; self.max_block]];
         self.ref_raw = [vec![0.0; self.max_block], vec![0.0; self.max_block]];
         self.pre = [vec![0.0; self.max_block], vec![0.0; self.max_block]];
         self.pre_delay[0].alloc(dry_len);
@@ -1040,6 +1062,8 @@ impl Plugin for OpenMultiband {
                 s.module.reset();
                 s.dry[0].clear();
                 s.dry[1].clear();
+                s.key[0].clear();
+                s.key[1].clear();
                 s.fade = if s.on { 1.0 } else { 0.0 };
             }
             b.align[0].clear();
@@ -1701,6 +1725,40 @@ mod tests {
             let us = t0.elapsed().as_secs_f64() * 1e6 / blocks as f64;
             let budget = 64.0 / 48_000.0 * 1e6;
             println!("{name:28}: {us:6.1} us/block ({:4.1}% of one core)", 100.0 * us / budget);
+        }
+    }
+
+    #[test]
+    fn external_key_is_in_step_with_each_sections_audio() {
+        // One section on at a time, the program as its key: External must match Internal bit for bit.
+        // A section after others gets the key delayed by their latency, as it gets their audio.
+        let n = 4096;
+        let program: Vec<f32> = (0..n).map(|i| (i as f32 * 0.0654).sin() * if i < n / 2 { 0.01 } else { 0.5 }).collect();
+        for key_name in ["gate", "comp", "deexp", "decomp"] {
+            let run = |external: bool| -> Vec<f32> {
+                let mut p = OpenMultiband::default();
+                disable_all_dynamics(&mut p);
+                p.set_param("bandCount", 0.0);
+                p.set_param(&format!("b1.{key_name}.on"), 1.0);
+                p.set_param(&format!("b1.{key_name}.threshold"), -20.0);
+                p.set_param(&format!("b1.{key_name}.ratio"), 10.0);
+                p.set_param(&format!("b1.{key_name}.keySource"), if external { 1.0 } else { 0.0 });
+                p.prepare(48_000.0, 256, 2);
+                let mut out = Vec::with_capacity(n);
+                for chunk in program.chunks(256) {
+                    let mut l = chunk.to_vec();
+                    let mut r = l.clone();
+                    let mut io: [&mut [f32]; 2] = [&mut l, &mut r];
+                    if external {
+                        p.process_buses(&mut io, Some(&[chunk, chunk]), chunk.len());
+                    } else {
+                        p.process_buses(&mut io, None, chunk.len());
+                    }
+                    out.extend_from_slice(&l);
+                }
+                out
+            };
+            assert!(run(true) == run(false), "{key_name}: the external key runs ahead of the section's audio");
         }
     }
 }
