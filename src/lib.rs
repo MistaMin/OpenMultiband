@@ -453,6 +453,8 @@ impl BandState {
 }
 /// Crossover settle time: a band stack built for a new band count or slope runs this long before it is heard.
 const RETOPO_SETTLE_MS: f32 = 9.0;
+/// Settle time for a Zero Latency change that adds latency: the new stack runs this long before it is heard.
+const SETTLE_MS: f32 = 50.0;
 
 /// Milliseconds as whole samples.
 fn ms_samples(ms: f32, sr: f32) -> usize {
@@ -860,6 +862,8 @@ enum Stage {
     Dip,
     /// Latency grows: the output repeats the last `grow` samples; the old chain is paused.
     Replay,
+    /// Zero Latency grows: the old chain resumes on its input `grow` samples late while the new one settles.
+    Hold,
     /// Crossfade from the old chain to the new one.
     Ramp,
     /// Latency shrinks: the new chain plays while the output fades back in.
@@ -952,6 +956,7 @@ pub struct OpenMultiband {
     sample_rate: f32,
     max_block: usize,
     fade_len: usize,
+    settle_len: usize,
     // Pre-allocated scratch buffers (zero allocation on audio thread).
     scratch: Scratch,
     /// Band sum of each chain for this block.
@@ -1005,6 +1010,7 @@ impl Default for OpenMultiband {
             sample_rate: 48_000.0,
             max_block: 0,
             fade_len: 0,
+            settle_len: 0,
             scratch: Scratch::default(),
             sums: Default::default(),
             ref_raw: Default::default(),
@@ -1142,14 +1148,21 @@ impl OpenMultiband {
 
     /// The build is complete and the switch begins. A shrink, and a band count or slope change that grows the latency,
     /// keep the old chain audible until the new one is warm: its latency, plus a settle. A band count or slope change
-    /// settles for RETOPO_SETTLE_MS. A Zero Latency change does not wait for a settle yet.
+    /// settles for RETOPO_SETTLE_MS; a Zero Latency change settles for SETTLE_MS when it adds latency and not at all
+    /// when it removes it. A Zero Latency growth reports first, so its settle is heard after the report.
     fn begin(&mut self, t: &mut Transition) {
         let (lo, ln) = (self.chains[t.old].latency(), self.chains[t.new].latency());
         let (a, b) = (&self.chains[t.old], &self.chains[t.new]);
         let retopo = a.bands_active != b.bands_active || a.slope != b.slope;
         t.shrink = ln < lo;
         t.warm_first = retopo && ln > lo;
-        let settle = if retopo { ms_samples(RETOPO_SETTLE_MS, self.sample_rate) } else { 0 };
+        let settle = if retopo {
+            ms_samples(RETOPO_SETTLE_MS, self.sample_rate)
+        } else if t.shrink {
+            0
+        } else {
+            self.settle_len
+        };
         self.switches += 1;
         t.stage = if ln > lo && !retopo { Stage::Dip } else { Stage::Warm };
         t.elapsed = 0;
@@ -1204,10 +1217,18 @@ impl OpenMultiband {
                     self.limiter.module.set_zero_latency(self.chains[t.new].zero);
                     self.pre_delay[0].clear();
                     self.pre_delay[1].clear();
-                    t.stage = if t.warm_first { Stage::Replay } else { Stage::Rise };
+                    t.stage = if t.grow > 0 { Stage::Replay } else { Stage::Rise };
                 }
                 Stage::Replay if t.elapsed >= t.switch_at + t.grow => {
                     // A warm new stack takes over by a crossfade from the old one, which resumes on its delayed input.
+                    if t.warm_first {
+                        t.stage = Stage::Ramp;
+                        t.ramp_at = t.elapsed;
+                    } else {
+                        t.stage = Stage::Hold;
+                    }
+                }
+                Stage::Hold if t.elapsed >= t.warm_at.max(t.switch_at + t.grow) => {
                     t.stage = Stage::Ramp;
                     t.ramp_at = t.elapsed;
                 }
@@ -1247,6 +1268,7 @@ impl OpenMultiband {
             Stage::Rise => ((1.0 - self.dip) / self.dip_step).ceil() as usize,
             Stage::Replay => (t.switch_at + t.grow).saturating_sub(t.elapsed),
             Stage::Warm => t.warm_at.saturating_sub(t.elapsed),
+            Stage::Hold => t.warm_at.max(t.switch_at + t.grow).saturating_sub(t.elapsed),
             Stage::Ramp => (t.ramp_at + self.fade_len).saturating_sub(t.elapsed),
         };
         left.max(1)
@@ -1318,8 +1340,8 @@ impl OpenMultiband {
             }
             Some(t) => {
                 // Held: the old chain resumes on its input `grow` samples late, so its output is on the new timing.
-                let held = t.grow > 0 && t.stage == Stage::Ramp;
-                let run_old = matches!(t.stage, Stage::Warm | Stage::Dip | Stage::Ramp);
+                let held = t.grow > 0 && matches!(t.stage, Stage::Hold | Stage::Ramp);
+                let run_old = matches!(t.stage, Stage::Warm | Stage::Dip | Stage::Hold | Stage::Ramp);
                 if held {
                     let lag = t.grow + n;
                     self.in_hist[0].peek(lag, &mut self.hold[0][..n]);
@@ -1383,7 +1405,7 @@ impl OpenMultiband {
                     right.copy_from_slice(&self.sums[t.new][1][..n]);
                 }
                 // Build is filtered out above; listed for exhaustiveness (the heard chain is `old` during a build).
-                Stage::Warm | Stage::Dip | Stage::Build => {
+                Stage::Warm | Stage::Dip | Stage::Hold | Stage::Build => {
                     left.copy_from_slice(&self.sums[t.old][0][..n]);
                     right.copy_from_slice(&self.sums[t.old][1][..n]);
                 }
@@ -1539,6 +1561,7 @@ impl Plugin for OpenMultiband {
         self.dip_step = 1.0 / self.dip_len as f32;
         self.delta_step = 1.0 / (DELTA_GLIDE_MS * 1e-3 * self.sample_rate);
         self.fade_len = ms_samples(FADE_MS, self.sample_rate);
+        self.settle_len = ms_samples(SETTLE_MS, self.sample_rate);
         self.apply_now();
         for c in &mut self.chains {
             c.snap_fades();
