@@ -1991,13 +1991,20 @@ mod tests {
         p.prepare(48_000.0, 256, 2);
         assert!(p.latency() > 0);
         p.set_param("zeroLatency", 1.0);
-        for _ in 0..4 {
+        // The new stack is built over a few blocks first; the latency then drops to zero.
+        for _ in 0..16 {
+            if p.latency() == 0 {
+                break;
+            }
             block(&mut p, &mut vec![0.0; 256], &mut vec![0.0; 256]);
         }
         assert_eq!(p.latency(), 0);
         // Back to lookahead.
         p.set_param("zeroLatency", 0.0);
-        for _ in 0..4 {
+        for _ in 0..16 {
+            if p.latency() > 0 {
+                break;
+            }
             block(&mut p, &mut vec![0.0; 256], &mut vec![0.0; 256]);
         }
         assert!(p.latency() > 0);
@@ -2254,5 +2261,382 @@ mod tests {
             };
             assert!(run(true) == run(false), "{key_name}: the external key runs ahead of the section's audio");
         }
+    }
+
+    /// Stereo steady tones for the switch tests: a 1 kHz and an 80 Hz sine, `t0` samples in.
+    fn tones(t0: usize, n: usize, amp: f32) -> (Vec<f32>, Vec<f32>) {
+        let tau = std::f32::consts::TAU;
+        let l: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = (t0 + i) as f32 / 48_000.0;
+                amp * (0.6 * (tau * 1000.0 * t).sin() + 0.4 * (tau * 80.0 * t).sin())
+            })
+            .collect();
+        let r = l.iter().map(|v| v * 0.8).collect();
+        (l, r)
+    }
+
+    /// The newest `n` samples of the pre-gain output (what a replay copies), per channel, in time order.
+    fn last_pre_gain(p: &OpenMultiband, n: usize) -> [Vec<f32>; 2] {
+        std::array::from_fn(|c| {
+            let d = &p.out_hist[c];
+            let len = d.buf.len();
+            (0..n).map(|i| d.buf[(d.pos + len - n + i) % len]).collect()
+        })
+    }
+
+    /// Zero Latency off: the output repeats the last `lat` samples, then the old chain resumes on its input
+    /// `lat` late. Checked bit for bit against an instance that never switched: its output, `lat` late.
+    #[test]
+    fn zero_latency_off_replays_then_resumes_on_the_same_timeline() {
+        let dip = ms_samples(DIP_MS, 48_000.0);
+        for (n, look) in [(64usize, 0.0f32), (256, 0.0), (512, 0.0), (64, 10.0)] {
+            let make = || {
+                let mut p = OpenMultiband::default();
+                disable_all_dynamics(&mut p);
+                p.set_param("b1.comp.on", 1.0);
+                p.set_param("b1.comp.threshold", -30.0);
+                p.set_param("b1.comp.ratio", 10.0);
+                p.set_param("b1.comp.lookahead", look);
+                p.set_param("zeroLatency", 1.0);
+                p.prepare(48_000.0, n, 2);
+                p
+            };
+            let (mut sw, mut reference) = (make(), make());
+            let t_switch = 24_000 / n * n;
+            let (mut sw_out, mut ref_out) = (Vec::new(), Vec::new());
+            // The sample at which the switch begins (the new stack is built over a few blocks before it).
+            let mut begin = None;
+            for t in (0..t_switch + 6_000).step_by(n) {
+                if t == t_switch {
+                    sw.set_param("zeroLatency", 0.0);
+                }
+                let (mut l, mut r) = tones(t, n, 0.3);
+                block(&mut sw, &mut l, &mut r);
+                sw_out.extend_from_slice(&last_pre_gain(&sw, n)[0]);
+                if begin.is_none() && matches!(sw.trans, Some(tr) if tr.stage != Stage::Build) {
+                    begin = Some(t);
+                }
+                let (mut l, mut r) = tones(t, n, 0.3);
+                block(&mut reference, &mut l, &mut r);
+                ref_out.extend_from_slice(&last_pre_gain(&reference, n)[0]);
+            }
+            let t0 = begin.expect("the switch must begin within the test");
+            assert!(t0 >= t_switch, "the switch begins after the change");
+            let lat = sw.latency();
+            assert!(lat > 0 && reference.latency() == 0, "look {look}: latency {lat}");
+            assert_eq!(sw.switches, 1);
+            let warm = lat + ms_samples(RETOPO_SETTLE_MS, 48_000.0);
+            for t in t0..t0 + dip {
+                assert_eq!(sw_out[t].to_bits(), ref_out[t].to_bits(), "n {n} look {look}: dip sample {t}");
+            }
+            for t in t0 + dip..t0 + lat {
+                assert_eq!(sw_out[t].to_bits(), sw_out[t - lat].to_bits(), "n {n} look {look}: replay sample {t}");
+            }
+            for t in t0 + dip..t0 + warm {
+                assert_eq!(sw_out[t].to_bits(), ref_out[t - lat].to_bits(), "n {n} look {look}: resumed sample {t}");
+            }
+        }
+    }
+
+    /// Band count change with the same latency: the heard stack plays bit for bit until the new one has settled.
+    #[test]
+    fn band_count_switch_keeps_the_heard_stack_until_the_new_one_settles() {
+        for n in [64usize, 256, 512] {
+            let make = || {
+                let mut p = OpenMultiband::default();
+                p.prepare(48_000.0, n, 2);
+                p
+            };
+            let (mut sw, mut reference) = (make(), make());
+            let t_switch = 24_000 / n * n;
+            let (mut sw_out, mut ref_out) = (Vec::new(), Vec::new());
+            for t in (0..t_switch + 12_000).step_by(n) {
+                if t == t_switch {
+                    sw.set_param("bandCount", 2.0); // 4 -> 3 bands
+                }
+                let (mut l, mut r) = tones(t, n, 0.3);
+                block(&mut sw, &mut l, &mut r);
+                sw_out.extend_from_slice(&last_pre_gain(&sw, n)[0]);
+                let (mut l, mut r) = tones(t, n, 0.3);
+                block(&mut reference, &mut l, &mut r);
+                ref_out.extend_from_slice(&last_pre_gain(&reference, n)[0]);
+            }
+            assert_eq!(sw.latency(), reference.latency(), "default settings keep the latency");
+            assert_eq!(sw.chains[sw.cur].bands_active, 3);
+            assert!(sw.trans.is_none(), "the switch has finished");
+            let warm = sw.latency() + ms_samples(RETOPO_SETTLE_MS, 48_000.0);
+            for t in t_switch..t_switch + warm {
+                assert_eq!(sw_out[t].to_bits(), ref_out[t].to_bits(), "n {n}: heard stack sample {t}");
+            }
+        }
+    }
+
+    /// A change back to the heard topology while the other stack is still being built cancels the build: no switch,
+    /// and the heard stack plays bit for bit as if nothing had been asked.
+    #[test]
+    fn a_change_back_during_the_build_cancels_it() {
+        let n = 64usize;
+        let make = || {
+            let mut p = OpenMultiband::default();
+            p.prepare(48_000.0, n, 2);
+            p
+        };
+        let (mut sw, mut reference) = (make(), make());
+        for t in (0..24_000).step_by(n) {
+            if t == 12_000 {
+                sw.set_param("bandCount", 2.0); // 4 -> 3 bands: the build starts
+            }
+            if t == 12_000 + 2 * n {
+                assert!(matches!(sw.trans, Some(tr) if tr.stage == Stage::Build), "a build must be running");
+                sw.set_param("bandCount", 3.0); // back to 4 bands before the build ends
+            }
+            let (mut l, mut r) = tones(t, n, 0.3);
+            let (mut l2, mut r2) = (l.clone(), r.clone());
+            block(&mut sw, &mut l, &mut r);
+            block(&mut reference, &mut l2, &mut r2);
+            assert!(l.iter().zip(&l2).all(|(a, b)| a.to_bits() == b.to_bits()), "block at sample {t}");
+        }
+        assert_eq!(sw.switches, 0, "the build was cancelled, so nothing switched");
+        assert!(sw.trans.is_none());
+        assert_eq!(sw.chains[sw.cur].bands_active, 4);
+    }
+
+    /// The issue 1 reproduction: after a band count, slope or Zero Latency switch the output must not sit at
+    /// exact zero for the new chain's refill time. Every case must stay below 10 silent samples.
+    #[test]
+    fn switches_do_not_mute_the_output() {
+        type Case = (&'static str, f32, f32, Option<(&'static str, f32)>);
+        let cases: [Case; 5] = [
+            ("bandCount", 3.0, 2.0, None),
+            ("xoverSlope", 1.0, 2.0, None),
+            ("zeroLatency", 1.0, 0.0, None),
+            ("zeroLatency", 0.0, 1.0, None),
+            ("zeroLatency", 1.0, 0.0, Some(("b1.comp.lookahead", 10.0))),
+        ];
+        for (param, before, after, look) in cases {
+            for b in [64usize, 256, 512] {
+                let mut p = OpenMultiband::default();
+                if let Some((id, v)) = look {
+                    p.set_param(id, v);
+                }
+                p.set_param(param, before);
+                p.prepare(48_000.0, b, 2);
+                let total = 96_000usize;
+                let switch = 48_000 / b * b;
+                let mut out = Vec::with_capacity(total);
+                let mut t = 0usize;
+                while t < total {
+                    if t == switch {
+                        p.set_param(param, after);
+                    }
+                    let mut l: Vec<f32> = (0..b).map(|i| (std::f64::consts::TAU * 1000.0 * (t + i) as f64 / 48_000.0).sin() as f32 * 0.25).collect();
+                    let mut r = l.clone();
+                    block(&mut p, &mut l, &mut r);
+                    out.extend_from_slice(&l);
+                    t += b;
+                }
+                let (mut run, mut longest) = (0usize, 0usize);
+                for v in &out[switch..] {
+                    run = if v.abs() < 1e-6 { run + 1 } else { 0 };
+                    longest = longest.max(run);
+                }
+                assert!(longest < 10, "{param} {before} -> {after} (look {look:?}), block {b}: {longest} silent samples after the switch");
+            }
+        }
+    }
+
+    /// A switch while the limiter holds gain down must not step the output: the limiter keeps its gain across it.
+    #[test]
+    fn switch_while_the_limiter_reduces_gain_makes_no_step() {
+        let n = 64;
+        let mut p = OpenMultiband::default();
+        disable_all_dynamics(&mut p);
+        p.set_param("b1.gain", 12.0);
+        p.set_param("limit.on", 1.0);
+        p.set_param("limit.ceiling", -12.0);
+        p.set_param("limit.attack", 0.0);
+        p.prepare(48_000.0, n, 2);
+        let t_switch = 24_000;
+        let (mut prev, mut worst_before, mut worst_after, mut reduced) = (0.0f32, 0.0f32, 0.0f32, false);
+        for t in (0..t_switch + 6_000).step_by(n) {
+            if t == t_switch {
+                p.set_param("bandCount", 2.0); // 4 -> 3 bands
+            }
+            let (mut l, mut r) = tones(t, n, 0.9);
+            block(&mut p, &mut l, &mut r);
+            reduced |= p.meters().reduction_db > 1.0;
+            for v in l {
+                let step = (v - prev).abs();
+                prev = v;
+                if t < t_switch {
+                    worst_before = worst_before.max(step);
+                } else if t < t_switch + 3_000 {
+                    worst_after = worst_after.max(step);
+                }
+            }
+        }
+        assert!(reduced, "the limiter must be reducing gain at the switch");
+        assert!(worst_after <= worst_before * 1.1, "step across the switch {worst_after} vs steady {worst_before}");
+    }
+
+    /// Latency that shrinks (4 -> 3 bands, the 10 ms look-ahead band goes): the heard stack plays bit for bit until
+    /// the new one is warm, then the 5 ms dip. The reported latency and the output (`cur`) change in the same host
+    /// block, and the output is never silent for more than a few samples. Checked at 64, 256 and 512 samples.
+    #[test]
+    fn a_shrinking_latency_switch_holds_the_heard_stack_until_the_new_one_is_warm() {
+        let dip = ms_samples(DIP_MS, 48_000.0);
+        for n in [64usize, 256, 512] {
+            let make = || {
+                let mut p = OpenMultiband::default();
+                for b in 1..=3 {
+                    p.set_param(&format!("b{b}.comp.lookahead"), 8.0);
+                }
+                p.set_param("b4.comp.lookahead", 10.0);
+                p.prepare(48_000.0, n, 2);
+                p
+            };
+            let (mut sw, mut reference) = (make(), make());
+            let before = sw.latency();
+            let t_switch = 24_000 / n * n;
+            let (mut sw_out, mut ref_out) = (Vec::new(), Vec::new());
+            let (mut lat, mut cur) = (before, sw.cur);
+            let (mut lat_block, mut cur_block) = (None, None);
+            for (k, t) in (0..t_switch + 16_000).step_by(n).enumerate() {
+                if t == t_switch {
+                    sw.set_param("bandCount", 2.0); // 4 -> 3 bands
+                }
+                let (mut l, mut r) = tones(t, n, 0.3);
+                block(&mut sw, &mut l, &mut r);
+                sw_out.extend_from_slice(&l);
+                let (mut l, mut r) = tones(t, n, 0.3);
+                block(&mut reference, &mut l, &mut r);
+                ref_out.extend_from_slice(&l);
+                if sw.latency() != lat {
+                    lat = sw.latency();
+                    lat_block.get_or_insert(k);
+                }
+                if sw.cur != cur {
+                    cur = sw.cur;
+                    cur_block.get_or_insert(k);
+                }
+            }
+            let after = sw.latency();
+            assert!(after < before, "n {n}: latency {before} -> {after}");
+            assert_eq!(sw.switches, 1, "n {n}");
+            assert!(lat_block.is_some(), "n {n}: the switch must finish within the test");
+            assert_eq!(lat_block, cur_block, "n {n}: the latency and the output switch in different blocks");
+            // The dip starts at least `dip + n` samples before the block that switches the output.
+            let dip_start = cur_block.unwrap() * n;
+            for t in t_switch..dip_start.saturating_sub(dip + n) {
+                assert_eq!(sw_out[t].to_bits(), ref_out[t].to_bits(), "n {n}: heard stack sample {t}");
+            }
+            let (mut run, mut longest) = (0usize, 0usize);
+            for v in &sw_out[t_switch..] {
+                run = if v.abs() < 1e-6 { run + 1 } else { 0 };
+                longest = longest.max(run);
+            }
+            assert!(longest <= 4, "n {n}: {longest} silent samples after the switch");
+        }
+    }
+
+    /// While a switch runs, later requests only replace the wanted topology: five changes make at most one more switch.
+    #[test]
+    fn dragged_values_make_at_most_one_more_switch() {
+        let n = 64;
+        let mut p = OpenMultiband::default();
+        p.prepare(48_000.0, n, 2);
+        for k in 0..400 {
+            let mut l: Vec<f32> = (0..n).map(|i| ((k * n + i) as f32 * 0.02).sin() * 0.3).collect();
+            let mut r = l.clone();
+            if k == 2 {
+                for v in [0.0f32, 1.0, 2.0, 3.0, 4.0] {
+                    p.set_param("bandCount", v); // five values while the first switch runs
+                }
+            }
+            block(&mut p, &mut l, &mut r);
+        }
+        assert!(p.switches <= 2, "switches {}", p.switches);
+        assert!(!p.topology_pending());
+        assert_eq!(p.chains[p.cur].bands_active, 5);
+    }
+
+    /// Reset or prepare in the middle of a switch leaves the state of a fresh instance with the same settings.
+    #[test]
+    fn prepare_and_reset_mid_switch_render_like_a_fresh_instance() {
+        let tone = |t0: usize, n: usize| -> (Vec<f32>, Vec<f32>) { tones(t0, n, 0.3) };
+        let fresh = |sr: f32, n: usize, zero: bool, bands: Option<f32>| {
+            let mut p = OpenMultiband::default();
+            if let Some(b) = bands {
+                p.set_param("bandCount", b);
+            }
+            p.set_param("zeroLatency", if zero { 1.0 } else { 0.0 });
+            p.prepare(sr, n, 2);
+            p
+        };
+        let render = |p: &mut OpenMultiband, n: usize, blocks: usize| -> Vec<f32> {
+            let mut out = Vec::new();
+            for b in 0..blocks {
+                let (mut l, mut r) = tone(b * n, n);
+                block(p, &mut l, &mut r);
+                out.extend_from_slice(&l);
+                out.extend_from_slice(&r);
+            }
+            out
+        };
+        // Renders whole blocks until the running switch is in `stage` (a switch builds its stack over a few blocks).
+        let until = |p: &mut OpenMultiband, n: usize, stage: Stage| {
+            for _ in 0..1000 {
+                if matches!(p.trans, Some(t) if t.stage == stage) {
+                    return;
+                }
+                render(p, n, 1);
+            }
+            panic!("the switch never reached {stage:?}");
+        };
+        // Reset while the other stack is still being built.
+        let mut p = OpenMultiband::default();
+        p.prepare(48_000.0, 128, 2);
+        p.set_param("bandCount", 2.0);
+        render(&mut p, 128, 2);
+        assert!(matches!(p.trans, Some(t) if t.stage == Stage::Build), "a build must be running");
+        p.reset();
+        assert_eq!(render(&mut p, 128, 200), render(&mut fresh(48_000.0, 128, false, Some(2.0)), 128, 200), "reset mid-build");
+
+        // Reset while a band-count change is still settling.
+        let mut p = OpenMultiband::default();
+        p.prepare(48_000.0, 128, 2);
+        p.set_param("bandCount", 2.0);
+        until(&mut p, 128, Stage::Warm);
+        p.reset();
+        assert_eq!(render(&mut p, 128, 200), render(&mut fresh(48_000.0, 128, false, Some(2.0)), 128, 200), "reset mid-warm-up");
+
+        // Reset during a zero-latency-off replay (the latency has grown, the old chain is paused).
+        let mut p = OpenMultiband::default();
+        p.prepare(48_000.0, 128, 2);
+        p.set_param("zeroLatency", 1.0);
+        render(&mut p, 128, 12);
+        assert!(p.trans.is_none(), "zero latency on must have settled");
+        p.set_param("zeroLatency", 0.0);
+        until(&mut p, 128, Stage::Replay);
+        p.reset();
+        assert_eq!(render(&mut p, 128, 200), render(&mut fresh(48_000.0, 128, false, None), 128, 200), "reset mid-replay");
+
+        // Prepare at another rate and block size during the zero-latency dip.
+        let mut p = OpenMultiband::default();
+        p.prepare(48_000.0, 64, 2);
+        p.set_param("zeroLatency", 1.0);
+        until(&mut p, 64, Stage::Dip);
+        p.prepare(96_000.0, 256, 2);
+        assert_eq!(render(&mut p, 256, 80), render(&mut fresh(96_000.0, 256, true, None), 256, 80), "prepare mid-dip");
+
+        // Prepare at another block size while the other stack is still being built.
+        let mut p = OpenMultiband::default();
+        p.prepare(48_000.0, 64, 2);
+        p.set_param("bandCount", 2.0);
+        render(&mut p, 64, 2);
+        assert!(matches!(p.trans, Some(t) if t.stage == Stage::Build), "a build must be running");
+        p.prepare(96_000.0, 256, 2);
+        assert_eq!(render(&mut p, 256, 80), render(&mut fresh(96_000.0, 256, false, Some(2.0)), 256, 80), "prepare mid-build");
     }
 }
