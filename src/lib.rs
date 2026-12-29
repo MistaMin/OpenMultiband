@@ -452,10 +452,18 @@ impl BandState {
     }
 }
 
-pub struct OpenMultiband {
-    values: Vec<f32>,
+/// One complete band stack: its crossover, its bands, and the topology it was built for.
+struct Chain {
     crossover: Crossover,
     bands: [BandState; MAX_BANDS],
+    zero: bool,
+    bands_active: usize,
+    slope: Slope,
+}
+
+pub struct OpenMultiband {
+    values: Vec<f32>,
+    chain: Chain,
     limiter: Section,
     in_gain: f32,
     in_gain_target: f32,
@@ -481,11 +489,8 @@ pub struct OpenMultiband {
     shared: Arc<Shared>,
     // Topology state (dips 5 ms when changed live).
     zero_want: bool,
-    zero: bool,
     bands_want: usize,
-    bands_active: usize,
     slope_want: Slope,
-    slope_active: Slope,
     dip: f32,
     dip_step: f32,
     autogain: autogain::AutoGain,
@@ -543,8 +548,7 @@ impl Default for OpenMultiband {
         let bands: [BandState; MAX_BANDS] = std::array::from_fn(|_| BandState::new());
         let mut p = Self {
             values: values.clone(),
-            crossover: Crossover::default(),
-            bands,
+            chain: Chain { crossover: Crossover::default(), bands, zero: false, bands_active: 4, slope: Slope::Db24 },
             limiter: Section::new(Box::new(dynamics::Limiter::default())),
             in_gain: 1.0,
             in_gain_target: 1.0,
@@ -568,11 +572,8 @@ impl Default for OpenMultiband {
             view: [0.0; 16],
             shared: Arc::new(Shared::default()),
             zero_want: false,
-            zero: false,
             bands_want: 4,
-            bands_active: 4,
             slope_want: Slope::Db24,
-            slope_active: Slope::Db24,
             dip: 1.0,
             dip_step: 1.0,
             autogain: autogain::AutoGain::new(48_000.0, false),
@@ -586,7 +587,7 @@ impl Default for OpenMultiband {
             p.set_param_index(i, v);
         }
         p.apply_topology();
-        for b in &mut p.bands {
+        for b in &mut p.chain.bands {
             b.bypass_fade = if b.bypass { 1.0 } else { 0.0 };
             for s in &mut b.sections {
                 s.fade = if s.on { 1.0 } else { 0.0 };
@@ -602,12 +603,12 @@ impl OpenMultiband {
     /// (offline bounces must match). Auto Gain has its own rule: `restart_auto_gain`.
     fn snap_glides(&mut self) {
         self.delta_mix = if self.delta { 1.0 } else { 0.0 };
-        let active = self.bands_active;
-        let any_solo = (0..active).any(|b| self.bands[b].solo);
+        let active = self.chain.bands_active;
+        let any_solo = (0..active).any(|b| self.chain.bands[b].solo);
         for b in 0..MAX_BANDS {
-            self.bands[b].aud = if any_solo {
-                if self.bands[b].solo { 1.0 } else { 0.0 }
-            } else if self.bands[b].mute {
+            self.chain.bands[b].aud = if any_solo {
+                if self.chain.bands[b].solo { 1.0 } else { 0.0 }
+            } else if self.chain.bands[b].mute {
                 0.0
             } else {
                 1.0
@@ -626,17 +627,17 @@ impl OpenMultiband {
     }
 
     fn topology_pending(&self) -> bool {
-        self.zero != self.zero_want || self.bands_active != self.bands_want || self.slope_active != self.slope_want
+        self.chain.zero != self.zero_want || self.chain.bands_active != self.bands_want || self.chain.slope != self.slope_want
     }
 
     fn apply_topology(&mut self) {
-        self.zero = self.zero_want;
-        self.bands_active = self.bands_want;
-        self.slope_active = self.slope_want;
-        self.crossover.set_topology(self.bands_active, self.slope_active);
-        for b in &mut self.bands {
+        self.chain.zero = self.zero_want;
+        self.chain.bands_active = self.bands_want;
+        self.chain.slope = self.slope_want;
+        self.chain.crossover.set_topology(self.chain.bands_active, self.chain.slope);
+        for b in &mut self.chain.bands {
             for s in &mut b.sections {
-                s.module.set_zero_latency(self.zero);
+                s.module.set_zero_latency(self.chain.zero);
                 s.module.reset();
                 s.dry[0].clear();
                 s.dry[1].clear();
@@ -648,7 +649,7 @@ impl OpenMultiband {
             b.dry_band[0].clear();
             b.dry_band[1].clear();
         }
-        self.limiter.module.set_zero_latency(self.zero);
+        self.limiter.module.set_zero_latency(self.chain.zero);
         self.limiter.module.reset();
         self.limiter.dry[0].clear();
         self.limiter.dry[1].clear();
@@ -657,7 +658,7 @@ impl OpenMultiband {
     }
 
     fn max_band_latency(&self) -> usize {
-        (0..self.bands_active).map(|b| self.bands[b].latency()).max().unwrap_or(0)
+        (0..self.chain.bands_active).map(|b| self.chain.bands[b].latency()).max().unwrap_or(0)
     }
 
     fn total_latency(&self) -> usize {
@@ -702,7 +703,7 @@ impl OpenMultiband {
 
         // Split into 1..=6 bands plus matched all-pass phase reference.
         let [ref_l, ref_r] = &mut self.ref_raw;
-        self.crossover.split_block(left, right, &mut self.band_l, &mut self.band_r, &mut ref_l[..n], &mut ref_r[..n]);
+        self.chain.crossover.split_block(left, right, &mut self.band_l, &mut self.band_r, &mut ref_l[..n], &mut ref_r[..n]);
 
         let max_band_lat = self.max_band_latency();
         let total_lat = max_band_lat + self.limiter.module.latency();
@@ -714,8 +715,8 @@ impl OpenMultiband {
         self.sum[0][..n].fill(0.0);
         self.sum[1][..n].fill(0.0);
 
-        let active = self.bands_active;
-        let any_solo = (0..active).any(|b| self.bands[b].solo);
+        let active = self.chain.bands_active;
+        let any_solo = (0..active).any(|b| self.chain.bands[b].solo);
         let step = self.fade_step;
         let smooth = self.smooth;
 
@@ -727,14 +728,14 @@ impl OpenMultiband {
                 self.shared.band_summary(b, 0.0, -200.0);
                 continue;
             }
-            let band_lat = self.bands[b].latency();
+            let band_lat = self.chain.bands[b].latency();
             let align_d = max_band_lat.saturating_sub(band_lat);
             let bl = &mut self.band_l[b][..n];
             let br = &mut self.band_r[b][..n];
             self.band_dry_l[..n].copy_from_slice(bl);
             self.band_dry_r[..n].copy_from_slice(br);
 
-            let band = &mut self.bands[b];
+            let band = &mut self.chain.bands[b];
             let aud_target = if any_solo {
                 if band.solo { 1.0 } else { 0.0 }
             } else if band.mute {
@@ -1006,8 +1007,8 @@ impl Plugin for OpenMultiband {
         self.sample_rate = sample_rate.max(1.0);
         self.max_block = max_block.max(1);
         let dry_len = max_latency_samples(self.sample_rate) + 2;
-        self.crossover.prepare(self.sample_rate);
-        for b in &mut self.bands {
+        self.chain.crossover.prepare(self.sample_rate);
+        for b in &mut self.chain.bands {
             for s in &mut b.sections {
                 s.module.prepare(self.sample_rate, self.max_block);
                 s.dry[0].alloc(dry_len);
@@ -1056,8 +1057,8 @@ impl Plugin for OpenMultiband {
     }
 
     fn reset(&mut self) {
-        self.crossover.reset();
-        for b in &mut self.bands {
+        self.chain.crossover.reset();
+        for b in &mut self.chain.bands {
             for s in &mut b.sections {
                 s.module.reset();
                 s.dry[0].clear();
@@ -1135,7 +1136,7 @@ impl Plugin for OpenMultiband {
                 return true;
             }
             i if (P_XOVER_BASE..P_XOVER_BASE + MAX_SPLITS).contains(&i) => {
-                self.crossover.set_freq(i - P_XOVER_BASE, value);
+                self.chain.crossover.set_freq(i - P_XOVER_BASE, value);
                 return true;
             }
             _ => {}
@@ -1151,7 +1152,7 @@ impl Plugin for OpenMultiband {
             return true;
         }
 
-        for (b, bl) in self.bands.iter_mut().zip(LAYOUT.bands.iter()) {
+        for (b, bl) in self.chain.bands.iter_mut().zip(LAYOUT.bands.iter()) {
             if index == bl.gain {
                 b.gain_db = value;
                 b.gain_target = db_to_gain(value);
@@ -1192,7 +1193,7 @@ impl Plugin for OpenMultiband {
             self.restart_auto_gain();
         }
         self.offline = offline;
-        for b in &mut self.bands {
+        for b in &mut self.chain.bands {
             for s in &mut b.sections {
                 s.module.set_offline(offline);
             }
@@ -1260,9 +1261,9 @@ impl Plugin for OpenMultiband {
 
     fn meters(&self) -> MeterFrame {
         let mut m = MeterFrame::SILENT;
-        let band_gr = (0..self.bands_active)
-            .filter(|&b| !self.bands[b].bypass && !self.bands[b].mute)
-            .flat_map(|b| self.bands[b].sections.iter().filter(|s| s.on).map(|s| s.module.meters().reduction_db))
+        let band_gr = (0..self.chain.bands_active)
+            .filter(|&b| !self.chain.bands[b].bypass && !self.chain.bands[b].mute)
+            .flat_map(|b| self.chain.bands[b].sections.iter().filter(|s| s.on).map(|s| s.module.meters().reduction_db))
             .fold(0.0f32, f32::max);
         let lim_gr = if self.limiter.on { self.limiter.module.meters().reduction_db } else { 0.0 };
         m.reduction_db = band_gr.max(lim_gr);
@@ -1531,7 +1532,7 @@ mod tests {
             }
         }
         assert_eq!(p.latency(), 0);
-        assert_eq!(p.bands_active, 6);
+        assert_eq!(p.chain.bands_active, 6);
         assert!(worst < 0.03, "click step {worst}");
     }
 
