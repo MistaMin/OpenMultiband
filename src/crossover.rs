@@ -296,6 +296,7 @@ impl Channel {
 }
 
 /// Stereo 1-to-6-band all-pass-matched Linkwitz-Riley crossover.
+#[derive(Clone)]
 pub struct Crossover {
     sr: f64,
     bands: usize,

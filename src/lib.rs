@@ -451,49 +451,451 @@ impl BandState {
         self.sections.iter().map(|s| s.module.latency()).sum()
     }
 }
+/// Crossover settle time: a band stack built for a new band count or slope runs this long before it is heard.
+const RETOPO_SETTLE_MS: f32 = 9.0;
+/// Settle time for a Zero Latency change that adds latency: the new stack runs this long before it is heard.
+const SETTLE_MS: f32 = 50.0;
 
-pub struct OpenMultiband {
-    values: Vec<f32>,
+/// Milliseconds as whole samples.
+fn ms_samples(ms: f32, sr: f32) -> usize {
+    (ms * 1e-3 * sr).round() as usize
+}
+
+impl Delay {
+    /// Reads the samples `lag - i` before the newest one into `out[i]`, without storing. `lag >= out.len()`.
+    #[inline]
+    fn peek(&self, lag: usize, out: &mut [f32]) {
+        let n = self.buf.len();
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = self.buf[(self.pos + n + i - lag) % n];
+        }
+    }
+
+    /// Replaces `x` with the samples written `d` before each one, and stores them: the output repeats itself.
+    #[inline]
+    fn replay(&mut self, x: &mut [f32], d: usize) {
+        let n = self.buf.len();
+        for v in x.iter_mut() {
+            let r = self.buf[(self.pos + n - d) % n];
+            self.buf[self.pos] = r;
+            self.pos = if self.pos + 1 == n { 0 } else { self.pos + 1 };
+            *v = r;
+        }
+    }
+}
+
+/// A smoothed value that has stopped: one more step gives back the same bits.
+/// At 1 or 2 samples asking costs more than the per-sample loop, hence `n > 2` at each use.
+#[inline]
+fn still(v: f32, target: f32, k: f32) -> bool {
+    (v + (target - v) * k).to_bits() == v.to_bits()
+}
+
+impl Section {
+    fn clear_lines(&mut self) {
+        for d in self.dry.iter_mut().chain(self.key.iter_mut()) {
+            d.clear();
+        }
+    }
+}
+
+impl BandState {
+    fn clear_lines(&mut self) {
+        for s in &mut self.sections {
+            s.clear_lines();
+        }
+        for d in self.align.iter_mut().chain(self.dry_band.iter_mut()) {
+            d.clear();
+        }
+    }
+}
+
+/// Applies a per-band control to one band stack. False if `index` is not a band control.
+fn set_band_param(bands: &mut [BandState; MAX_BANDS], index: usize, value: f32) -> bool {
+    for (b, bl) in bands.iter_mut().zip(LAYOUT.bands.iter()) {
+        if index == bl.gain {
+            b.gain_db = value;
+            b.gain_target = db_to_gain(value);
+            return true;
+        }
+        if index == bl.solo {
+            b.solo = value >= 0.5;
+            return true;
+        }
+        if index == bl.mute {
+            b.mute = value >= 0.5;
+            return true;
+        }
+        if index == bl.bypass {
+            b.bypass = value >= 0.5;
+            return true;
+        }
+        for (s, sl) in b.sections.iter_mut().zip(bl.sections.iter()) {
+            if index == sl.on {
+                s.on = value >= 0.5;
+                return true;
+            }
+            if (sl.base..sl.base + sl.count).contains(&index) {
+                s.module.set_param(index - sl.base, value);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Borrows the source chain for reading and the destination chain for writing (`src != dst`).
+fn two_chains(chains: &mut [Chain; 2], src: usize, dst: usize) -> (&Chain, &mut Chain) {
+    let (lo, hi) = chains.split_at_mut(1);
+    if src < dst { (&lo[0], &mut hi[0]) } else { (&hi[0], &mut lo[0]) }
+}
+
+/// One complete band stack: its crossover, its bands, and the topology it was built for.
+struct Chain {
     crossover: Crossover,
     bands: [BandState; MAX_BANDS],
-    limiter: Section,
-    in_gain: f32,
-    in_gain_target: f32,
-    out_gain: f32,
-    out_gain_target: f32,
-    smooth: f32,
-    fade_step: f32,
-    sample_rate: f32,
-    max_block: usize,
-    // Pre-allocated scratch buffers (zero allocation on audio thread).
+    zero: bool,
+    bands_active: usize,
+    slope: Slope,
+}
+
+impl Chain {
+    fn new() -> Self {
+        Self { crossover: Crossover::default(), bands: std::array::from_fn(|_| BandState::new()), zero: false, bands_active: 4, slope: Slope::Db24 }
+    }
+
+    fn prepare(&mut self, sr: f32, max_block: usize, dry_len: usize) {
+        self.crossover.prepare(sr);
+        for b in &mut self.bands {
+            for s in &mut b.sections {
+                s.module.prepare(sr, max_block);
+                for d in s.dry.iter_mut().chain(s.key.iter_mut()) {
+                    d.alloc(dry_len);
+                }
+            }
+            for d in b.align.iter_mut().chain(b.dry_band.iter_mut()) {
+                d.alloc(dry_len);
+            }
+        }
+    }
+
+    /// Gains, bypass and section fades land on their targets (a pass after prepare or reset starts the same).
+    fn snap_fades(&mut self) {
+        for b in &mut self.bands {
+            b.gain = b.gain_target;
+            b.bypass_fade = if b.bypass { 1.0 } else { 0.0 };
+            for s in &mut b.sections {
+                s.fade = if s.on { 1.0 } else { 0.0 };
+            }
+        }
+    }
+
+    /// Takes the topology: each module resets and every delay line clears, so nothing of an earlier use is heard.
+    fn configure_bands(&mut self, zero: bool, bands: usize, slope: Slope) {
+        self.zero = zero;
+        self.bands_active = bands;
+        self.slope = slope;
+        for b in 0..MAX_BANDS {
+            self.configure_band(b, zero);
+        }
+    }
+
+    /// One band of `configure_bands`. A switch runs these while the heard stack plays alone, a few bands per callback.
+    fn configure_band(&mut self, b: usize, zero: bool) {
+        let band = &mut self.bands[b];
+        for s in &mut band.sections {
+            s.module.set_zero_latency(zero);
+            s.module.reset();
+        }
+        band.clear_lines();
+    }
+
+    fn latency(&self) -> usize {
+        (0..self.bands_active).map(|b| self.bands[b].latency()).max().unwrap_or(0)
+    }
+}
+
+/// Per-block buffers shared by both chains. A chain runs to its end before the next one starts.
+#[derive(Default)]
+struct Scratch {
     band_l: [Vec<f32>; MAX_BANDS],
     band_r: [Vec<f32>; MAX_BANDS],
     band_dry_l: Vec<f32>,
     band_dry_r: Vec<f32>,
     sec_dry: [Vec<f32>; 2],
     sec_key: [Vec<f32>; 2],
-    ref_raw: [Vec<f32>; 2],
-    pre: [Vec<f32>; 2],
-    pre_delay: [Delay; 2],
-    sum: [Vec<f32>; 2],
-    mono: Vec<f32>,
     view: [f32; 16],
-    shared: Arc<Shared>,
-    // Topology state (dips 5 ms when changed live).
-    zero_want: bool,
-    zero: bool,
-    bands_want: usize,
-    bands_active: usize,
-    slope_want: Slope,
-    slope_active: Slope,
-    dip: f32,
-    dip_step: f32,
-    autogain: autogain::AutoGain,
-    offline: bool,
-    delta: bool,
-    delta_mix: f32,
-    delta_step: f32,
-    key_hold: usize,
+}
+
+impl Scratch {
+    fn new(m: usize) -> Self {
+        Self {
+            band_l: std::array::from_fn(|_| vec![0.0; m]),
+            band_r: std::array::from_fn(|_| vec![0.0; m]),
+            band_dry_l: vec![0.0; m],
+            band_dry_r: vec![0.0; m],
+            sec_dry: [vec![0.0; m], vec![0.0; m]],
+            sec_key: [vec![0.0; m], vec![0.0; m]],
+            view: [0.0; 16],
+        }
+    }
+}
+
+/// Runs one chain over a block: the crossover, the four sections of each band, and the band sum into `out`.
+/// `ref_out` receives the chain's phase reference. `report` says whether its meters go to the host UI.
+#[allow(clippy::too_many_arguments)]
+fn run_chain(
+    ch: &mut Chain,
+    sc: &mut Scratch,
+    shared: &Shared,
+    input: [&[f32]; 2],
+    key: Option<[&[f32]; 2]>,
+    out: &mut [Vec<f32>; 2],
+    ref_out: &mut [Vec<f32>; 2],
+    report: bool,
+    fade_step: f32,
+    smooth: f32,
+) {
+    let n = input[0].len();
+    let [ref_l, ref_r] = ref_out;
+    // Split into 1..=6 bands plus matched all-pass phase reference.
+    ch.crossover.split_block(input[0], input[1], &mut sc.band_l, &mut sc.band_r, &mut ref_l[..n], &mut ref_r[..n]);
+
+    let max_band_lat = ch.latency();
+    out[0][..n].fill(0.0);
+    out[1][..n].fill(0.0);
+
+    let active = ch.bands_active;
+    let any_solo = (0..active).any(|b| ch.bands[b].solo);
+    let step = fade_step;
+    for b in 0..MAX_BANDS {
+        if b >= active {
+            if report {
+                for si in 0..BAND_SECTIONS {
+                    shared.band_section(b, si, [0.0; 2], [-200.0; 2], false);
+                }
+                shared.band_summary(b, 0.0, -200.0);
+            }
+            continue;
+        }
+        let band_lat = ch.bands[b].latency();
+        let align_d = max_band_lat.saturating_sub(band_lat);
+        let bl = &mut sc.band_l[b][..n];
+        let br = &mut sc.band_r[b][..n];
+        sc.band_dry_l[..n].copy_from_slice(bl);
+        sc.band_dry_r[..n].copy_from_slice(br);
+
+        let band = &mut ch.bands[b];
+        let aud_target = if any_solo {
+            if band.solo { 1.0 } else { 0.0 }
+        } else if band.mute {
+            0.0
+        } else {
+            1.0
+        };
+
+        let mut net_gain_db = 0.0f32;
+        let skip_chain = band.bypass && band.bypass_fade >= 1.0;
+        if skip_chain {
+            // Fully bypassed: pass clean crossover band through max_band_lat alignment only.
+            if report {
+                for si in 0..BAND_SECTIONS {
+                    shared.band_section(b, si, [0.0; 2], [-200.0; 2], false);
+                }
+            }
+        } else {
+            if !band.bypass && band.bypass_fade >= 1.0 {
+                for s in &mut band.sections {
+                    s.module.reset();
+                }
+                band.align[0].clear();
+                band.align[1].clear();
+            }
+            // The key starts each band in step with its audio; each section then delays it by its latency, as the audio.
+            if let Some([kl, kr]) = key {
+                sc.sec_key[0][..n].copy_from_slice(kl);
+                sc.sec_key[1][..n].copy_from_slice(kr);
+            }
+            for si in BAND_CHAIN {
+                let s = &mut band.sections[si];
+                let lat = s.module.latency();
+                if !s.on && s.fade <= 0.0 {
+                    s.dry[0].run(bl, lat);
+                    s.dry[1].run(br, lat);
+                    if key.is_some() {
+                        s.key[0].run(&mut sc.sec_key[0][..n], lat);
+                        s.key[1].run(&mut sc.sec_key[1][..n], lat);
+                    }
+                    if report {
+                        shared.band_section(b, si, [0.0; 2], [-200.0; 2], false);
+                    }
+                    continue;
+                }
+                if s.on && s.fade <= 0.0 {
+                    s.module.reset();
+                }
+                sc.sec_dry[0][..n].copy_from_slice(bl);
+                sc.sec_dry[1][..n].copy_from_slice(br);
+                match key {
+                    Some(_) => s.module.process_keyed(bl, br, &sc.sec_key[0][..n], &sc.sec_key[1][..n]),
+                    None => s.module.process_keyed(bl, br, &sc.sec_dry[0][..n], &sc.sec_dry[1][..n]),
+                }
+                if key.is_some() {
+                    s.key[0].run(&mut sc.sec_key[0][..n], lat);
+                    s.key[1].run(&mut sc.sec_key[1][..n], lat);
+                }
+                let target = if s.on { 1.0 } else { 0.0 };
+                if target == 1.0 && s.fade == 1.0 {
+                    // Fully on: the dry copy is never mixed in, only kept for later.
+                    s.dry[0].feed(&sc.sec_dry[0][..n], lat);
+                    s.dry[1].feed(&sc.sec_dry[1][..n], lat);
+                } else {
+                    s.dry[0].run(&mut sc.sec_dry[0][..n], lat);
+                    s.dry[1].run(&mut sc.sec_dry[1][..n], lat);
+                    for i in 0..n {
+                        let (dl, dr) = (sc.sec_dry[0][i], sc.sec_dry[1][i]);
+                        if s.fade != target {
+                            s.fade = if s.fade < target { (s.fade + step).min(1.0) } else { (s.fade - step).max(0.0) };
+                        }
+                        if s.fade < 1.0 {
+                            bl[i] = dl + (bl[i] - dl) * s.fade;
+                            br[i] = dr + (br[i] - dr) * s.fade;
+                        }
+                    }
+                }
+                let got = s.module.view(&mut sc.view);
+                let lift = s.module.lift_db();
+                let red = s.module.meters().reduction_db;
+                let (g, d) = if got >= 4 {
+                    ([sc.view[0], sc.view[1]], [sc.view[2], sc.view[3]])
+                } else {
+                    ([lift - red; 2], [-200.0; 2])
+                };
+                let dom = if g[0].abs() >= g[1].abs() { g[0] } else { g[1] };
+                net_gain_db += dom * s.fade;
+                if report {
+                    shared.band_section(b, si, g, d, true);
+                }
+            }
+        }
+
+        // Align to the longest band. Its output is read in place below.
+        if !skip_chain {
+            band.align[0].run(bl, align_d);
+            band.align[1].run(br, align_d);
+        }
+
+        let byp_target = if band.bypass { 1.0 } else { 0.0 };
+        // The dry copy is read only while the band is, or may turn, bypassed.
+        if skip_chain || band.bypass_fade > 0.0 || byp_target > 0.0 {
+            band.dry_band[0].run(&mut sc.band_dry_l[..n], max_band_lat);
+            band.dry_band[1].run(&mut sc.band_dry_r[..n], max_band_lat);
+        } else {
+            band.dry_band[0].feed(&sc.band_dry_l[..n], max_band_lat);
+            band.dry_band[1].feed(&sc.band_dry_r[..n], max_band_lat);
+        }
+
+        let mut band_peak = 0.0f32;
+        let plain = n > 2
+            && !skip_chain
+            && band.bypass_fade == 0.0
+            && byp_target == 0.0
+            && still(band.gain, band.gain_target, smooth)
+            && still(band.aud, aud_target, smooth);
+        if plain {
+            let (g, a) = (band.gain, band.aud);
+            for v in bl.iter_mut().chain(br.iter_mut()) {
+                *v = *v * g * a;
+            }
+            band_peak = peak(peak(0.0, bl), br);
+            for (s, v) in out[0][..n].iter_mut().zip(bl.iter()) {
+                *s += *v;
+            }
+            for (s, v) in out[1][..n].iter_mut().zip(br.iter()) {
+                *s += *v;
+            }
+        } else {
+            for i in 0..n {
+                let dry_l = sc.band_dry_l[i];
+                let dry_r = sc.band_dry_r[i];
+                band.gain += (band.gain_target - band.gain) * smooth;
+                band.aud += (aud_target - band.aud) * smooth;
+                if band.bypass_fade != byp_target {
+                    band.bypass_fade = if band.bypass_fade < byp_target {
+                        (band.bypass_fade + step).min(1.0)
+                    } else {
+                        (band.bypass_fade - step).max(0.0)
+                    };
+                }
+                let (wl, wr) = if skip_chain {
+                    (dry_l, dry_r)
+                } else {
+                    let al = bl[i] * band.gain;
+                    let ar = br[i] * band.gain;
+                    if band.bypass_fade > 0.0 {
+                        (al + (dry_l - al) * band.bypass_fade, ar + (dry_r - ar) * band.bypass_fade)
+                    } else {
+                        (al, ar)
+                    }
+                };
+                let ol = wl * band.aud;
+                let or = wr * band.aud;
+                band_peak = band_peak.max(ol.abs()).max(or.abs());
+                out[0][i] += ol;
+                out[1][i] += or;
+            }
+        }
+        if report {
+            shared.band_summary(b, if skip_chain { 0.0 } else { net_gain_db }, lin_to_db(band_peak));
+        }
+    }
+}
+
+/// Where a switch stands. Each stage ends at a sample count or, for the dip, at silence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// The other stack is built while the heard one plays alone: one band, or the finishing step, per 64 samples.
+    Build,
+    /// The old chain plays while the new one settles: a crossfade when the latency is unchanged, a dip otherwise.
+    Warm,
+    /// Latency changes: the output fades out, the old chain still plays.
+    Dip,
+    /// Latency grows: the output repeats the last `grow` samples; the old chain is paused.
+    Replay,
+    /// Zero Latency grows: the old chain resumes on its input `grow` samples late while the new one settles.
+    Hold,
+    /// Crossfade from the old chain to the new one.
+    Ramp,
+    /// Latency shrinks: the new chain plays while the output fades back in.
+    Rise,
+}
+
+/// A running switch between the two chains.
+#[derive(Clone, Copy, Debug)]
+struct Transition {
+    stage: Stage,
+    old: usize,
+    new: usize,
+    /// Samples since the switch began.
+    elapsed: usize,
+    /// Elapsed sample at which the latency changed (the dip bottom).
+    switch_at: usize,
+    /// Latency growth in samples (new minus old); 0 when the latency is unchanged or shrinks.
+    grow: usize,
+    /// Elapsed sample from which the new chain's output is valid (its latency plus settle time).
+    warm_at: usize,
+    /// Elapsed sample at which the crossfade began.
+    ramp_at: usize,
+    /// Latency shrinks: the old chain plays until the new one is warm, then the dip (`dip_at`) and the switch.
+    shrink: bool,
+    /// A band count or slope change that grows the latency: like a shrink, the report waits until the new one is warm.
+    warm_first: bool,
+    /// Elapsed sample at which the dip began.
+    dip_at: usize,
+    /// Topology the build is for (zero latency, band count, slope); a change of it restarts the build.
+    target: (bool, usize, Slope),
+    /// Build steps done: one per band, then the finishing step.
+    built: usize,
 }
 
 fn log_line(msg: &str) {
@@ -536,15 +938,68 @@ fn lin_to_db(v: f32) -> f32 {
     if v > 1e-9 { 20.0 * v.log10() } else { -200.0 }
 }
 
+pub struct OpenMultiband {
+    values: Vec<f32>,
+    /// Two band stacks. `cur` is the one whose topology the host hears; a switch builds the other one alongside.
+    chains: [Chain; 2],
+    cur: usize,
+    trans: Option<Transition>,
+    /// Switches started since prepare.
+    switches: usize,
+    limiter: Section,
+    in_gain: f32,
+    in_gain_target: f32,
+    out_gain: f32,
+    out_gain_target: f32,
+    smooth: f32,
+    fade_step: f32,
+    sample_rate: f32,
+    max_block: usize,
+    fade_len: usize,
+    settle_len: usize,
+    // Pre-allocated scratch buffers (zero allocation on audio thread).
+    scratch: Scratch,
+    /// Band sum of each chain for this block.
+    sums: [[Vec<f32>; 2]; 2],
+    ref_raw: [Vec<f32>; 2],
+    pre: [Vec<f32>; 2],
+    pre_delay: [Delay; 2],
+    gain_tmp: Vec<f32>,
+    zeros: Vec<f32>,
+    hold: [Vec<f32>; 2],
+    hold_key: [Vec<f32>; 2],
+    /// What a switch replays: the input after its gain, the external key, and the output before its gain.
+    in_hist: [Delay; 2],
+    key_hist: [Delay; 2],
+    out_hist: [Delay; 2],
+    mono: Vec<f32>,
+    shared: Arc<Shared>,
+    // Wanted topology: the latest request. A running switch leaves it for the next one.
+    zero_want: bool,
+    bands_want: usize,
+    slope_want: Slope,
+    dip: f32,
+    dip_step: f32,
+    /// Samples the output takes to fade out for a switch (and back in); `dip_step` is 1 over this.
+    dip_len: usize,
+    autogain: autogain::AutoGain,
+    offline: bool,
+    delta: bool,
+    delta_mix: f32,
+    delta_step: f32,
+    key_hold: usize,
+}
+
 impl Default for OpenMultiband {
     fn default() -> Self {
         log_panics();
         let values: Vec<f32> = INFO.params.iter().map(|p| p.default).collect();
-        let bands: [BandState; MAX_BANDS] = std::array::from_fn(|_| BandState::new());
         let mut p = Self {
             values: values.clone(),
-            crossover: Crossover::default(),
-            bands,
+            chains: [Chain::new(), Chain::new()],
+            cur: 0,
+            trans: None,
+            switches: 0,
             limiter: Section::new(Box::new(dynamics::Limiter::default())),
             in_gain: 1.0,
             in_gain_target: 1.0,
@@ -554,27 +1009,28 @@ impl Default for OpenMultiband {
             fade_step: 1.0,
             sample_rate: 48_000.0,
             max_block: 0,
-            band_l: std::array::from_fn(|_| Vec::new()),
-            band_r: std::array::from_fn(|_| Vec::new()),
-            band_dry_l: Vec::new(),
-            band_dry_r: Vec::new(),
-            sec_dry: Default::default(),
-            sec_key: Default::default(),
+            fade_len: 0,
+            settle_len: 0,
+            scratch: Scratch::default(),
+            sums: Default::default(),
             ref_raw: Default::default(),
             pre: Default::default(),
             pre_delay: Default::default(),
-            sum: Default::default(),
+            gain_tmp: Vec::new(),
+            zeros: Vec::new(),
+            hold: Default::default(),
+            hold_key: Default::default(),
+            in_hist: Default::default(),
+            key_hist: Default::default(),
+            out_hist: Default::default(),
             mono: Vec::new(),
-            view: [0.0; 16],
             shared: Arc::new(Shared::default()),
             zero_want: false,
-            zero: false,
             bands_want: 4,
-            bands_active: 4,
             slope_want: Slope::Db24,
-            slope_active: Slope::Db24,
             dip: 1.0,
             dip_step: 1.0,
+            dip_len: 1,
             autogain: autogain::AutoGain::new(48_000.0, false),
             offline: false,
             delta: false,
@@ -585,12 +1041,9 @@ impl Default for OpenMultiband {
         for (i, &v) in values.iter().enumerate() {
             p.set_param_index(i, v);
         }
-        p.apply_topology();
-        for b in &mut p.bands {
-            b.bypass_fade = if b.bypass { 1.0 } else { 0.0 };
-            for s in &mut b.sections {
-                s.fade = if s.on { 1.0 } else { 0.0 };
-            }
+        p.apply_now();
+        for c in &mut p.chains {
+            c.snap_fades();
         }
         p.limiter.fade = if p.limiter.on { 1.0 } else { 0.0 };
         p
@@ -602,16 +1055,18 @@ impl OpenMultiband {
     /// (offline bounces must match). Auto Gain has its own rule: `restart_auto_gain`.
     fn snap_glides(&mut self) {
         self.delta_mix = if self.delta { 1.0 } else { 0.0 };
-        let active = self.bands_active;
-        let any_solo = (0..active).any(|b| self.bands[b].solo);
-        for b in 0..MAX_BANDS {
-            self.bands[b].aud = if any_solo {
-                if self.bands[b].solo { 1.0 } else { 0.0 }
-            } else if self.bands[b].mute {
-                0.0
-            } else {
-                1.0
-            };
+        for c in &mut self.chains {
+            let active = c.bands_active;
+            let any_solo = (0..active).any(|b| c.bands[b].solo);
+            for b in 0..MAX_BANDS {
+                c.bands[b].aud = if any_solo {
+                    if c.bands[b].solo { 1.0 } else { 0.0 }
+                } else if c.bands[b].mute {
+                    0.0
+                } else {
+                    1.0
+                };
+            }
         }
         self.dip = 1.0;
         self.in_gain = self.in_gain_target;
@@ -625,56 +1080,214 @@ impl OpenMultiband {
         self.autogain = autogain::AutoGain::new(self.sample_rate, self.values[P_AUTO_GAIN] >= 0.5);
     }
 
+    /// The wanted topology differs from the one the host hears: a switch is due.
     fn topology_pending(&self) -> bool {
-        self.zero != self.zero_want || self.bands_active != self.bands_want || self.slope_active != self.slope_want
+        let c = &self.chains[self.cur];
+        self.zero_want != c.zero || self.bands_want != c.bands_active || self.slope_want != c.slope
     }
 
-    fn apply_topology(&mut self) {
-        self.zero = self.zero_want;
-        self.bands_active = self.bands_want;
-        self.slope_active = self.slope_want;
-        self.crossover.set_topology(self.bands_active, self.slope_active);
-        for b in &mut self.bands {
-            for s in &mut b.sections {
-                s.module.set_zero_latency(self.zero);
-                s.module.reset();
-                s.dry[0].clear();
-                s.dry[1].clear();
-                s.key[0].clear();
-                s.key[1].clear();
-            }
-            b.align[0].clear();
-            b.align[1].clear();
-            b.dry_band[0].clear();
-            b.dry_band[1].clear();
+    /// Makes the wanted topology the heard one at once, with both stacks fresh. Used only where nothing plays.
+    fn apply_now(&mut self) {
+        self.trans = None;
+        self.cur = 0;
+        let (zero, bands, slope) = (self.zero_want, self.bands_want, self.slope_want);
+        for c in &mut self.chains {
+            c.crossover.set_topology(bands, slope);
+            c.crossover.reset();
+            c.configure_bands(zero, bands, slope);
         }
-        self.limiter.module.set_zero_latency(self.zero);
-        self.limiter.module.reset();
-        self.limiter.dry[0].clear();
-        self.limiter.dry[1].clear();
+        self.limiter.module.set_zero_latency(zero);
         self.pre_delay[0].clear();
         self.pre_delay[1].clear();
     }
 
-    fn max_band_latency(&self) -> usize {
-        (0..self.bands_active).map(|b| self.bands[b].latency()).max().unwrap_or(0)
+    /// The wanted topology, as the chain config holds it: zero latency, band count, slope.
+    fn want(&self) -> (bool, usize, Slope) {
+        (self.zero_want, self.bands_want, self.slope_want)
+    }
+
+    /// Starts building the other chain for the wanted topology. The heard chain plays alone until `advance` has
+    /// built it.
+    fn start_transition(&mut self) {
+        let old = self.cur;
+        self.trans = Some(Transition {
+            stage: Stage::Build,
+            old,
+            new: 1 - old,
+            elapsed: 0,
+            switch_at: 0,
+            grow: 0,
+            warm_at: 0,
+            ramp_at: 0,
+            shrink: false,
+            warm_first: false,
+            dip_at: 0,
+            target: self.want(),
+            built: 0,
+        });
+    }
+
+    /// Last build step: the crossover (cloned from the heard chain, reset if its topology changed), the band gains
+    /// and the section fades go to the new chain. Its modules and delay lines were set up band by band.
+    fn finish_build(&mut self, new: usize, (zero, bands, slope): (bool, usize, Slope)) {
+        let (src, dst) = two_chains(&mut self.chains, self.cur, new);
+        dst.crossover = src.crossover.clone();
+        dst.crossover.set_topology(bands, slope);
+        dst.zero = zero;
+        dst.bands_active = bands;
+        dst.slope = slope;
+        for (d, s) in dst.bands.iter_mut().zip(src.bands.iter()) {
+            d.gain = s.gain;
+            d.aud = s.aud;
+            d.bypass_fade = s.bypass_fade;
+            for (ds, ss) in d.sections.iter_mut().zip(s.sections.iter()) {
+                ds.fade = ss.fade;
+            }
+        }
+    }
+
+    /// The build is complete and the switch begins. A shrink, and a band count or slope change that grows the latency,
+    /// keep the old chain audible until the new one is warm: its latency, plus a settle. A band count or slope change
+    /// settles for RETOPO_SETTLE_MS; a Zero Latency change settles for SETTLE_MS when it adds latency and not at all
+    /// when it removes it. A Zero Latency growth reports first, so its settle is heard after the report.
+    fn begin(&mut self, t: &mut Transition) {
+        let (lo, ln) = (self.chains[t.old].latency(), self.chains[t.new].latency());
+        let (a, b) = (&self.chains[t.old], &self.chains[t.new]);
+        let retopo = a.bands_active != b.bands_active || a.slope != b.slope;
+        t.shrink = ln < lo;
+        t.warm_first = retopo && ln > lo;
+        let settle = if retopo {
+            ms_samples(RETOPO_SETTLE_MS, self.sample_rate)
+        } else if t.shrink {
+            0
+        } else {
+            self.settle_len
+        };
+        self.switches += 1;
+        t.stage = if ln > lo && !retopo { Stage::Dip } else { Stage::Warm };
+        t.elapsed = 0;
+        t.switch_at = 0;
+        t.grow = ln.saturating_sub(lo);
+        t.warm_at = ln + settle;
+        t.ramp_at = 0;
+        t.dip_at = 0;
+    }
+
+    /// Steps the running switch through its stages. Called at each chunk start, so a stage ends on a chunk edge.
+    /// `room` is the most samples the chunk may run; a build pays its setup from them.
+    /// Only the newest wanted topology is kept: a switch that ends with another one wanted starts it at once.
+    fn advance(&mut self, room: usize) {
+        // A new switch starts in the callback that saw the change, so its first build steps run there too.
+        if self.trans.is_none() {
+            if !(self.topology_pending() && self.dip >= 1.0) {
+                return;
+            }
+            self.start_transition();
+        }
+        // A newer wanted topology restarts a switch that is still warming: the heard chain has not changed yet.
+        if matches!(self.trans, Some(t) if t.stage == Stage::Warm && t.target != self.want()) && self.topology_pending() {
+            self.start_transition();
+        }
+        let Some(mut t) = self.trans else { return };
+        loop {
+            match t.stage {
+                Stage::Build => {
+                    if !self.topology_pending() {
+                        // Back on the heard topology: nothing to build.
+                        self.trans = None;
+                        return;
+                    }
+                    if t.target != self.want() {
+                        t.target = self.want();
+                        t.built = 0;
+                    }
+                    // Setup is paid for by the audio it runs beside: one band, or the finishing step, per 64 samples.
+                    let mut steps = (room / 64).max(1);
+                    while steps > 0 && t.built <= MAX_BANDS {
+                        if t.built < MAX_BANDS {
+                            self.chains[t.new].configure_band(t.built, t.target.0);
+                        } else {
+                            self.finish_build(t.new, t.target);
+                        }
+                        t.built += 1;
+                        steps -= 1;
+                    }
+                    if t.built <= MAX_BANDS {
+                        break;
+                    }
+                    self.begin(&mut t);
+                    continue;
+                }
+                Stage::Dip if t.elapsed >= t.dip_at + self.dip_len => {
+                    // Silent: the reported latency changes here, as it did on main.
+                    t.switch_at = t.elapsed;
+                    self.cur = t.new;
+                    self.limiter.module.set_zero_latency(self.chains[t.new].zero);
+                    self.pre_delay[0].clear();
+                    self.pre_delay[1].clear();
+                    t.stage = if t.grow > 0 { Stage::Replay } else { Stage::Rise };
+                }
+                Stage::Replay if t.elapsed >= t.switch_at + t.grow => {
+                    // A warm new stack takes over by a crossfade from the old one, which resumes on its delayed input.
+                    if t.warm_first {
+                        t.stage = Stage::Ramp;
+                        t.ramp_at = t.elapsed;
+                    } else {
+                        t.stage = Stage::Hold;
+                    }
+                }
+                Stage::Hold if t.elapsed >= t.warm_at.max(t.switch_at + t.grow) => {
+                    t.stage = Stage::Ramp;
+                    t.ramp_at = t.elapsed;
+                }
+                Stage::Warm if t.elapsed >= t.warm_at => {
+                    if t.shrink || t.warm_first {
+                        // The new chain is warm: the dip to it starts now, and the old chain plays until then.
+                        t.dip_at = t.elapsed;
+                        t.stage = Stage::Dip;
+                    } else {
+                        t.stage = Stage::Ramp;
+                        t.ramp_at = t.elapsed;
+                    }
+                }
+                Stage::Ramp if t.elapsed >= t.ramp_at + self.fade_len => {
+                    self.cur = t.new;
+                    self.limiter.module.set_zero_latency(self.chains[t.new].zero);
+                    self.trans = None;
+                    return;
+                }
+                Stage::Rise if self.dip >= 1.0 => {
+                    self.trans = None;
+                    return;
+                }
+                _ => break,
+            }
+        }
+        self.trans = Some(t);
+    }
+
+    /// Samples the next chunk may run before the running switch reaches its next stage edge.
+    fn stage_limit(&self) -> usize {
+        let Some(t) = self.trans else { return usize::MAX };
+        let left = match t.stage {
+            // A build step runs the heard chain alone for the whole chunk.
+            Stage::Build => usize::MAX,
+            Stage::Dip => (t.dip_at + self.dip_len).saturating_sub(t.elapsed),
+            Stage::Rise => ((1.0 - self.dip) / self.dip_step).ceil() as usize,
+            Stage::Replay => (t.switch_at + t.grow).saturating_sub(t.elapsed),
+            Stage::Warm => t.warm_at.saturating_sub(t.elapsed),
+            Stage::Hold => t.warm_at.max(t.switch_at + t.grow).saturating_sub(t.elapsed),
+            Stage::Ramp => (t.ramp_at + self.fade_len).saturating_sub(t.elapsed),
+        };
+        left.max(1)
     }
 
     fn total_latency(&self) -> usize {
-        self.max_band_latency() + self.limiter.module.latency()
+        self.chains[self.cur].latency() + self.limiter.module.latency()
     }
 
     fn run(&mut self, left: &mut [f32], right: &mut [f32], key: Option<[&[f32]; 2]>) {
-        // A smoothed value that has stopped: one more step gives back the same bits.
-        // At 1 or 2 samples asking costs more than the per-sample loop, hence `n > 2` at each use.
-        #[inline]
-        fn still(v: f32, target: f32, k: f32) -> bool {
-            (v + (target - v) * k).to_bits() == v.to_bits()
-        }
         let n = left.len();
-        if self.dip <= 0.0 && self.topology_pending() {
-            self.apply_topology();
-        }
         // ST-2: non-finite input never enters crossover, dynamics or Auto Gain state.
         for v in left.iter_mut().chain(right.iter_mut()) {
             if !v.is_finite() {
@@ -700,202 +1313,115 @@ impl OpenMultiband {
             }
         }
 
-        // Split into 1..=6 bands plus matched all-pass phase reference.
-        let [ref_l, ref_r] = &mut self.ref_raw;
-        self.crossover.split_block(left, right, &mut self.band_l, &mut self.band_r, &mut ref_l[..n], &mut ref_r[..n]);
+        // Histories for replays: the input (after its gain), the external key (zeros when absent), and the output.
+        self.in_hist[0].feed(left, 1);
+        self.in_hist[1].feed(right, 1);
+        match key {
+            Some([kl, kr]) => {
+                self.key_hist[0].feed(kl, 1);
+                self.key_hist[1].feed(kr, 1);
+            }
+            None => {
+                self.key_hist[0].feed(&self.zeros[..n], 1);
+                self.key_hist[1].feed(&self.zeros[..n], 1);
+            }
+        }
 
-        let max_band_lat = self.max_band_latency();
-        let total_lat = max_band_lat + self.limiter.module.latency();
+        let cur = self.cur;
+        // A build runs the heard chain alone, as it does with no switch running.
+        let trans = self.trans.filter(|t| t.stage != Stage::Build);
+        let (fade_step, smooth) = (self.fade_step, self.smooth);
+        match trans {
+            None => {
+                run_chain(
+                    &mut self.chains[cur],
+                    &mut self.scratch,
+                    &self.shared,
+                    [&left[..], &right[..]],
+                    key,
+                    &mut self.sums[cur],
+                    &mut self.ref_raw,
+                    true,
+                    fade_step,
+                    smooth,
+                );
+            }
+            Some(t) => {
+                // Held: the old chain resumes on its input `grow` samples late, so its output is on the new timing.
+                let held = t.grow > 0 && matches!(t.stage, Stage::Hold | Stage::Ramp);
+                let run_old = matches!(t.stage, Stage::Warm | Stage::Dip | Stage::Hold | Stage::Ramp);
+                if held {
+                    let lag = t.grow + n;
+                    self.in_hist[0].peek(lag, &mut self.hold[0][..n]);
+                    self.in_hist[1].peek(lag, &mut self.hold[1][..n]);
+                    if key.is_some() {
+                        self.key_hist[0].peek(lag, &mut self.hold_key[0][..n]);
+                        self.key_hist[1].peek(lag, &mut self.hold_key[1][..n]);
+                    }
+                }
+                // The reported chain runs last: its phase reference is the one the taps and Delta use.
+                let order = if cur == t.old { [t.new, t.old] } else { [t.old, t.new] };
+                for c in order {
+                    if c == t.old {
+                        if !run_old {
+                            continue;
+                        }
+                        let (inp, k) = if held {
+                            ([&self.hold[0][..n], &self.hold[1][..n]], key.map(|_| [&self.hold_key[0][..n], &self.hold_key[1][..n]]))
+                        } else {
+                            ([&left[..], &right[..]], key)
+                        };
+                        run_chain(&mut self.chains[c], &mut self.scratch, &self.shared, inp, k, &mut self.sums[c], &mut self.ref_raw, c == cur, fade_step, smooth);
+                    } else {
+                        run_chain(&mut self.chains[c], &mut self.scratch, &self.shared, [&left[..], &right[..]], key, &mut self.sums[c], &mut self.ref_raw, c == cur, fade_step, smooth);
+                    }
+                }
+            }
+        }
+
+        // Phase reference of the reported chain, delayed by its latency for the spectrum taps and Delta.
+        let total_lat = self.total_latency();
         for c in 0..2 {
             self.pre[c][..n].copy_from_slice(&self.ref_raw[c][..n]);
             self.pre_delay[c].run(&mut self.pre[c][..n], total_lat);
         }
 
-        self.sum[0][..n].fill(0.0);
-        self.sum[1][..n].fill(0.0);
-
-        let active = self.bands_active;
-        let any_solo = (0..active).any(|b| self.bands[b].solo);
-        let step = self.fade_step;
-        let smooth = self.smooth;
-
-        for b in 0..MAX_BANDS {
-            if b >= active {
-                for si in 0..BAND_SECTIONS {
-                    self.shared.band_section(b, si, [0.0; 2], [-200.0; 2], false);
-                }
-                self.shared.band_summary(b, 0.0, -200.0);
-                continue;
+        // The block's output: the heard chain, a crossfade of the two, or the replayed output.
+        let replay = matches!(trans, Some(t) if t.stage == Stage::Replay);
+        match trans {
+            None => {
+                left.copy_from_slice(&self.sums[cur][0][..n]);
+                right.copy_from_slice(&self.sums[cur][1][..n]);
             }
-            let band_lat = self.bands[b].latency();
-            let align_d = max_band_lat.saturating_sub(band_lat);
-            let bl = &mut self.band_l[b][..n];
-            let br = &mut self.band_r[b][..n];
-            self.band_dry_l[..n].copy_from_slice(bl);
-            self.band_dry_r[..n].copy_from_slice(br);
-
-            let band = &mut self.bands[b];
-            let aud_target = if any_solo {
-                if band.solo { 1.0 } else { 0.0 }
-            } else if band.mute {
-                0.0
-            } else {
-                1.0
-            };
-
-            let mut net_gain_db = 0.0f32;
-            let skip_chain = band.bypass && band.bypass_fade >= 1.0;
-            if skip_chain {
-                // Fully bypassed: pass clean crossover band through max_band_lat alignment only.
-                for si in 0..BAND_SECTIONS {
-                    self.shared.band_section(b, si, [0.0; 2], [-200.0; 2], false);
+            Some(t) => match t.stage {
+                Stage::Replay => {
+                    self.out_hist[0].replay(left, t.grow);
+                    self.out_hist[1].replay(right, t.grow);
                 }
-            } else {
-                if !band.bypass && band.bypass_fade >= 1.0 {
-                    for s in &mut band.sections {
-                        s.module.reset();
+                Stage::Ramp => {
+                    let k0 = t.elapsed - t.ramp_at;
+                    let fade = self.fade_len as f32;
+                    for i in 0..n {
+                        let f = (k0 + i) as f32 / fade;
+                        let (ol, or) = (self.sums[t.old][0][i], self.sums[t.old][1][i]);
+                        left[i] = ol + (self.sums[t.new][0][i] - ol) * f;
+                        right[i] = or + (self.sums[t.new][1][i] - or) * f;
                     }
-                    band.align[0].clear();
-                    band.align[1].clear();
                 }
-                // The key starts each band in step with its audio; each section then delays it by its latency, as the audio.
-                if let Some([kl, kr]) = key {
-                    self.sec_key[0][..n].copy_from_slice(kl);
-                    self.sec_key[1][..n].copy_from_slice(kr);
+                Stage::Rise => {
+                    left.copy_from_slice(&self.sums[t.new][0][..n]);
+                    right.copy_from_slice(&self.sums[t.new][1][..n]);
                 }
-                for si in BAND_CHAIN {
-                    let s = &mut band.sections[si];
-                    let lat = s.module.latency();
-                    if !s.on && s.fade <= 0.0 {
-                        s.dry[0].run(bl, lat);
-                        s.dry[1].run(br, lat);
-                        if key.is_some() {
-                            s.key[0].run(&mut self.sec_key[0][..n], lat);
-                            s.key[1].run(&mut self.sec_key[1][..n], lat);
-                        }
-                        self.shared.band_section(b, si, [0.0; 2], [-200.0; 2], false);
-                        continue;
-                    }
-                    if s.on && s.fade <= 0.0 {
-                        s.module.reset();
-                    }
-                    self.sec_dry[0][..n].copy_from_slice(bl);
-                    self.sec_dry[1][..n].copy_from_slice(br);
-                    match key {
-                        Some(_) => s.module.process_keyed(bl, br, &self.sec_key[0][..n], &self.sec_key[1][..n]),
-                        None => s.module.process_keyed(bl, br, &self.sec_dry[0][..n], &self.sec_dry[1][..n]),
-                    }
-                    if key.is_some() {
-                        s.key[0].run(&mut self.sec_key[0][..n], lat);
-                        s.key[1].run(&mut self.sec_key[1][..n], lat);
-                    }
-                    let target = if s.on { 1.0 } else { 0.0 };
-                    if target == 1.0 && s.fade == 1.0 {
-                        // Fully on: the dry copy is never mixed in, only kept for later.
-                        s.dry[0].feed(&self.sec_dry[0][..n], lat);
-                        s.dry[1].feed(&self.sec_dry[1][..n], lat);
-                    } else {
-                        s.dry[0].run(&mut self.sec_dry[0][..n], lat);
-                        s.dry[1].run(&mut self.sec_dry[1][..n], lat);
-                        for i in 0..n {
-                            let (dl, dr) = (self.sec_dry[0][i], self.sec_dry[1][i]);
-                            if s.fade != target {
-                                s.fade = if s.fade < target { (s.fade + step).min(1.0) } else { (s.fade - step).max(0.0) };
-                            }
-                            if s.fade < 1.0 {
-                                bl[i] = dl + (bl[i] - dl) * s.fade;
-                                br[i] = dr + (br[i] - dr) * s.fade;
-                            }
-                        }
-                    }
-                    let got = s.module.view(&mut self.view);
-                    let lift = s.module.lift_db();
-                    let red = s.module.meters().reduction_db;
-                    let (g, d) = if got >= 4 {
-                        ([self.view[0], self.view[1]], [self.view[2], self.view[3]])
-                    } else {
-                        ([lift - red; 2], [-200.0; 2])
-                    };
-                    let dom = if g[0].abs() >= g[1].abs() { g[0] } else { g[1] };
-                    net_gain_db += dom * s.fade;
-                    self.shared.band_section(b, si, g, d, true);
+                // Build is filtered out above; listed for exhaustiveness (the heard chain is `old` during a build).
+                Stage::Warm | Stage::Dip | Stage::Hold | Stage::Build => {
+                    left.copy_from_slice(&self.sums[t.old][0][..n]);
+                    right.copy_from_slice(&self.sums[t.old][1][..n]);
                 }
-            }
-
-            // Align to the longest band. Its output is read in place below.
-            if !skip_chain {
-                band.align[0].run(bl, align_d);
-                band.align[1].run(br, align_d);
-            }
-
-            let byp_target = if band.bypass { 1.0 } else { 0.0 };
-            // The dry copy is read only while the band is, or may turn, bypassed.
-            if skip_chain || band.bypass_fade > 0.0 || byp_target > 0.0 {
-                band.dry_band[0].run(&mut self.band_dry_l[..n], max_band_lat);
-                band.dry_band[1].run(&mut self.band_dry_r[..n], max_band_lat);
-            } else {
-                band.dry_band[0].feed(&self.band_dry_l[..n], max_band_lat);
-                band.dry_band[1].feed(&self.band_dry_r[..n], max_band_lat);
-            }
-
-            let mut band_peak = 0.0f32;
-            let plain = n > 2
-                && !skip_chain
-                && band.bypass_fade == 0.0
-                && byp_target == 0.0
-                && still(band.gain, band.gain_target, smooth)
-                && still(band.aud, aud_target, smooth);
-            if plain {
-                let (g, a) = (band.gain, band.aud);
-                for v in bl.iter_mut().chain(br.iter_mut()) {
-                    *v = *v * g * a;
-                }
-                band_peak = peak(peak(0.0, bl), br);
-                for (s, v) in self.sum[0][..n].iter_mut().zip(bl.iter()) {
-                    *s += *v;
-                }
-                for (s, v) in self.sum[1][..n].iter_mut().zip(br.iter()) {
-                    *s += *v;
-                }
-            } else {
-                for i in 0..n {
-                    let dry_l = self.band_dry_l[i];
-                    let dry_r = self.band_dry_r[i];
-                    band.gain += (band.gain_target - band.gain) * smooth;
-                    band.aud += (aud_target - band.aud) * smooth;
-                    if band.bypass_fade != byp_target {
-                        band.bypass_fade = if band.bypass_fade < byp_target {
-                            (band.bypass_fade + step).min(1.0)
-                        } else {
-                            (band.bypass_fade - step).max(0.0)
-                        };
-                    }
-                    let (wl, wr) = if skip_chain {
-                        (dry_l, dry_r)
-                    } else {
-                        let al = bl[i] * band.gain;
-                        let ar = br[i] * band.gain;
-                        if band.bypass_fade > 0.0 {
-                            (al + (dry_l - al) * band.bypass_fade, ar + (dry_r - ar) * band.bypass_fade)
-                        } else {
-                            (al, ar)
-                        }
-                    };
-                    let ol = wl * band.aud;
-                    let or = wr * band.aud;
-                    band_peak = band_peak.max(ol.abs()).max(or.abs());
-                    self.sum[0][i] += ol;
-                    self.sum[1][i] += or;
-                }
-            }
-            self.shared.band_summary(b, if skip_chain { 0.0 } else { net_gain_db }, lin_to_db(band_peak));
+            },
         }
 
-        // Copy summed bands back to left/right and run the global broadband Master Limiter.
-        left.copy_from_slice(&self.sum[0][..n]);
-        right.copy_from_slice(&self.sum[1][..n]);
-
-        {
+        if !replay {
+            // Master Limiter: one instance for both stacks; its gain state carries over a switch.
             let s = &mut self.limiter;
             let lat = s.module.latency();
             if !s.on && s.fade <= 0.0 {
@@ -906,18 +1432,19 @@ impl OpenMultiband {
                 if s.on && s.fade <= 0.0 {
                     s.module.reset();
                 }
-                self.sec_dry[0][..n].copy_from_slice(left);
-                self.sec_dry[1][..n].copy_from_slice(right);
-                s.module.process_keyed(left, right, &self.sec_dry[0][..n], &self.sec_dry[1][..n]);
+                self.scratch.sec_dry[0][..n].copy_from_slice(left);
+                self.scratch.sec_dry[1][..n].copy_from_slice(right);
+                s.module.process_keyed(left, right, &self.scratch.sec_dry[0][..n], &self.scratch.sec_dry[1][..n]);
                 let target = if s.on { 1.0 } else { 0.0 };
+                let step = self.fade_step;
                 if target == 1.0 && s.fade == 1.0 {
-                    s.dry[0].feed(&self.sec_dry[0][..n], lat);
-                    s.dry[1].feed(&self.sec_dry[1][..n], lat);
+                    s.dry[0].feed(&self.scratch.sec_dry[0][..n], lat);
+                    s.dry[1].feed(&self.scratch.sec_dry[1][..n], lat);
                 } else {
-                    s.dry[0].run(&mut self.sec_dry[0][..n], lat);
-                    s.dry[1].run(&mut self.sec_dry[1][..n], lat);
+                    s.dry[0].run(&mut self.scratch.sec_dry[0][..n], lat);
+                    s.dry[1].run(&mut self.scratch.sec_dry[1][..n], lat);
                     for i in 0..n {
-                        let (dl, dr) = (self.sec_dry[0][i], self.sec_dry[1][i]);
+                        let (dl, dr) = (self.scratch.sec_dry[0][i], self.scratch.sec_dry[1][i]);
                         if s.fade != target {
                             s.fade = if s.fade < target { (s.fade + step).min(1.0) } else { (s.fade - step).max(0.0) };
                         }
@@ -927,18 +1454,20 @@ impl OpenMultiband {
                         }
                     }
                 }
-                let got = s.module.view(&mut self.view);
+                let got = s.module.view(&mut self.scratch.view);
                 let red = s.module.meters().reduction_db;
-                let (g, d) = if got >= 4 { ([self.view[0], self.view[1]], [self.view[2], self.view[3]]) } else { ([-red; 2], [-200.0; 2]) };
+                let (g, d) = if got >= 4 { ([self.scratch.view[0], self.scratch.view[1]], [self.scratch.view[2], self.scratch.view[3]]) } else { ([-red; 2], [-200.0; 2]) };
                 self.shared.limiter(g, d, true);
             }
+            self.out_hist[0].feed(left, 1);
+            self.out_hist[1].feed(right, 1);
         }
 
         // Spectrum taps (aligned phase-reference input vs post-dynamics output before output gain).
         self.shared.push_taps([&self.pre[0][..n], &self.pre[1][..n]], [left, right]);
 
         let mut peak_out = [0.0f32; 2];
-        let dip_to = if self.topology_pending() { 0.0 } else { 1.0 };
+        let dip_to = if matches!(trans, Some(t) if t.stage == Stage::Dip) { 0.0 } else { 1.0 };
         let delta_to = if self.delta { 1.0 } else { 0.0 };
 
         // Apply Output Gain & Zero-Latency/Topology Dip; feed AutoGain before Delta.
@@ -948,8 +1477,8 @@ impl OpenMultiband {
                 *v *= g;
             }
             peak_out = [peak(0.0, left), peak(0.0, right)];
-            // Store g in sum[0] temporarily so Delta scales pre identically sample-by-sample.
-            self.sum[0][..n].fill(g);
+            // Store g in gain_tmp so Delta scales pre identically sample-by-sample.
+            self.gain_tmp[..n].fill(g);
         } else {
             for i in 0..n {
                 self.out_gain += (self.out_gain_target - self.out_gain) * smooth;
@@ -961,8 +1490,8 @@ impl OpenMultiband {
                 right[i] *= g;
                 peak_out[0] = peak_out[0].max(left[i].abs());
                 peak_out[1] = peak_out[1].max(right[i].abs());
-                // Store g in sum[0] temporarily so Delta scales pre identically sample-by-sample.
-                self.sum[0][i] = g;
+                // Store g in gain_tmp so Delta scales pre identically sample-by-sample.
+                self.gain_tmp[i] = g;
             }
         }
         self.shared.peaks(peak_in, peak_out);
@@ -977,7 +1506,7 @@ impl OpenMultiband {
                         (self.delta_mix - self.delta_step).max(0.0)
                     };
                 }
-                let m = self.delta_mix * self.sum[0][i];
+                let m = self.delta_mix * self.gain_tmp[i];
                 left[i] -= m * self.pre[0][i];
                 right[i] -= m * self.pre[1][i];
             }
@@ -1005,50 +1534,45 @@ impl Plugin for OpenMultiband {
     fn prepare(&mut self, sample_rate: f32, max_block: usize, _channels: usize) {
         self.sample_rate = sample_rate.max(1.0);
         self.max_block = max_block.max(1);
-        let dry_len = max_latency_samples(self.sample_rate) + 2;
-        self.crossover.prepare(self.sample_rate);
-        for b in &mut self.bands {
-            for s in &mut b.sections {
-                s.module.prepare(self.sample_rate, self.max_block);
-                s.dry[0].alloc(dry_len);
-                s.dry[1].alloc(dry_len);
-                s.key[0].alloc(dry_len);
-                s.key[1].alloc(dry_len);
-                s.fade = if s.on { 1.0 } else { 0.0 };
-            }
-            b.align[0].alloc(dry_len);
-            b.align[1].alloc(dry_len);
-            b.dry_band[0].alloc(dry_len);
-            b.dry_band[1].alloc(dry_len);
-            b.gain = b.gain_target;
-            b.bypass_fade = if b.bypass { 1.0 } else { 0.0 };
+        let m = self.max_block;
+        let max_lat = max_latency_samples(self.sample_rate);
+        let dry_len = max_lat + 2;
+        // Histories must reach a full latency back past the newest block.
+        let hist_len = max_lat + m + 2;
+        for c in &mut self.chains {
+            c.prepare(self.sample_rate, m, dry_len);
         }
-        self.limiter.module.prepare(self.sample_rate, self.max_block);
+        self.limiter.module.prepare(self.sample_rate, m);
         self.limiter.dry[0].alloc(dry_len);
         self.limiter.dry[1].alloc(dry_len);
         self.limiter.fade = if self.limiter.on { 1.0 } else { 0.0 };
 
-        for b in 0..MAX_BANDS {
-            self.band_l[b] = vec![0.0; self.max_block];
-            self.band_r[b] = vec![0.0; self.max_block];
+        self.scratch = Scratch::new(m);
+        self.sums = std::array::from_fn(|_| [vec![0.0; m], vec![0.0; m]]);
+        self.ref_raw = [vec![0.0; m], vec![0.0; m]];
+        self.pre = [vec![0.0; m], vec![0.0; m]];
+        self.hold = [vec![0.0; m], vec![0.0; m]];
+        self.hold_key = [vec![0.0; m], vec![0.0; m]];
+        self.gain_tmp = vec![0.0; m];
+        self.zeros = vec![0.0; m];
+        self.mono = vec![0.0; m];
+        for d in self.in_hist.iter_mut().chain(self.key_hist.iter_mut()).chain(self.out_hist.iter_mut()) {
+            d.alloc(hist_len);
         }
-        self.band_dry_l = vec![0.0; self.max_block];
-        self.band_dry_r = vec![0.0; self.max_block];
-        self.sec_dry = [vec![0.0; self.max_block], vec![0.0; self.max_block]];
-        self.sec_key = [vec![0.0; self.max_block], vec![0.0; self.max_block]];
-        self.ref_raw = [vec![0.0; self.max_block], vec![0.0; self.max_block]];
-        self.pre = [vec![0.0; self.max_block], vec![0.0; self.max_block]];
         self.pre_delay[0].alloc(dry_len);
         self.pre_delay[1].alloc(dry_len);
-        self.sum = [vec![0.0; self.max_block], vec![0.0; self.max_block]];
-        self.mono = vec![0.0; self.max_block];
 
         self.smooth = 1.0 - (-1.0 / (0.005 * self.sample_rate)).exp();
         self.fade_step = 1.0 / (FADE_MS * 1e-3 * self.sample_rate);
-        self.dip_step = 1.0 / (DIP_MS * 1e-3 * self.sample_rate);
+        // Whole samples, so the dip bottoms out exactly where the switch is timed (no float drift).
+        self.dip_len = ms_samples(DIP_MS, self.sample_rate).max(1);
+        self.dip_step = 1.0 / self.dip_len as f32;
         self.delta_step = 1.0 / (DELTA_GLIDE_MS * 1e-3 * self.sample_rate);
-        if self.topology_pending() {
-            self.apply_topology();
+        self.fade_len = ms_samples(FADE_MS, self.sample_rate);
+        self.settle_len = ms_samples(SETTLE_MS, self.sample_rate);
+        self.apply_now();
+        for c in &mut self.chains {
+            c.snap_fades();
         }
         self.snap_glides();
         self.restart_auto_gain();
@@ -1056,29 +1580,17 @@ impl Plugin for OpenMultiband {
     }
 
     fn reset(&mut self) {
-        self.crossover.reset();
-        for b in &mut self.bands {
-            for s in &mut b.sections {
-                s.module.reset();
-                s.dry[0].clear();
-                s.dry[1].clear();
-                s.key[0].clear();
-                s.key[1].clear();
-                s.fade = if s.on { 1.0 } else { 0.0 };
-            }
-            b.align[0].clear();
-            b.align[1].clear();
-            b.dry_band[0].clear();
-            b.dry_band[1].clear();
-            b.gain = b.gain_target;
-            b.bypass_fade = if b.bypass { 1.0 } else { 0.0 };
+        self.apply_now();
+        for c in &mut self.chains {
+            c.snap_fades();
         }
         self.limiter.module.reset();
         self.limiter.dry[0].clear();
         self.limiter.dry[1].clear();
         self.limiter.fade = if self.limiter.on { 1.0 } else { 0.0 };
-        self.pre_delay[0].clear();
-        self.pre_delay[1].clear();
+        for d in self.in_hist.iter_mut().chain(self.key_hist.iter_mut()).chain(self.out_hist.iter_mut()) {
+            d.clear();
+        }
         self.snap_glides();
         if self.offline {
             self.restart_auto_gain();
@@ -1108,7 +1620,7 @@ impl Plugin for OpenMultiband {
             P_ZERO_LATENCY => {
                 self.zero_want = value >= 0.5;
                 if self.max_block == 0 {
-                    self.apply_topology();
+                    self.apply_now();
                 }
                 return true;
             }
@@ -1123,19 +1635,21 @@ impl Plugin for OpenMultiband {
             P_BAND_COUNT => {
                 self.bands_want = (value.round() as usize + 1).clamp(1, MAX_BANDS);
                 if self.max_block == 0 {
-                    self.apply_topology();
+                    self.apply_now();
                 }
                 return true;
             }
             P_XOVER_SLOPE => {
                 self.slope_want = Slope::from_param(value);
                 if self.max_block == 0 {
-                    self.apply_topology();
+                    self.apply_now();
                 }
                 return true;
             }
             i if (P_XOVER_BASE..P_XOVER_BASE + MAX_SPLITS).contains(&i) => {
-                self.crossover.set_freq(i - P_XOVER_BASE, value);
+                for c in &mut self.chains {
+                    c.crossover.set_freq(i - P_XOVER_BASE, value);
+                }
                 return true;
             }
             _ => {}
@@ -1151,36 +1665,12 @@ impl Plugin for OpenMultiband {
             return true;
         }
 
-        for (b, bl) in self.bands.iter_mut().zip(LAYOUT.bands.iter()) {
-            if index == bl.gain {
-                b.gain_db = value;
-                b.gain_target = db_to_gain(value);
-                return true;
-            }
-            if index == bl.solo {
-                b.solo = value >= 0.5;
-                return true;
-            }
-            if index == bl.mute {
-                b.mute = value >= 0.5;
-                return true;
-            }
-            if index == bl.bypass {
-                b.bypass = value >= 0.5;
-                return true;
-            }
-            for (s, sl) in b.sections.iter_mut().zip(bl.sections.iter()) {
-                if index == sl.on {
-                    s.on = value >= 0.5;
-                    return true;
-                }
-                if (sl.base..sl.base + sl.count).contains(&index) {
-                    s.module.set_param(index - sl.base, value);
-                    return true;
-                }
-            }
+        // Both stacks take every band and section control, so a switch starts from the current settings.
+        let mut hit = false;
+        for c in &mut self.chains {
+            hit |= set_band_param(&mut c.bands, index, value);
         }
-        false
+        hit
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -1192,9 +1682,11 @@ impl Plugin for OpenMultiband {
             self.restart_auto_gain();
         }
         self.offline = offline;
-        for b in &mut self.bands {
-            for s in &mut b.sections {
-                s.module.set_offline(offline);
+        for c in &mut self.chains {
+            for b in &mut c.bands {
+                for s in &mut b.sections {
+                    s.module.set_offline(offline);
+                }
             }
         }
         self.limiter.module.set_offline(offline);
@@ -1226,11 +1718,9 @@ impl Plugin for OpenMultiband {
         let mut mono = std::mem::take(&mut self.mono);
         let mut start = 0;
         while start < frames {
-            let mut n = (frames - start).min(self.max_block);
-            if self.topology_pending() && self.dip > 0.0 {
-                // End the chunk where the 5 ms dip hits silence so switches complete inside large blocks.
-                n = n.min(((self.dip / self.dip_step).ceil() as usize).max(1));
-            }
+            let room = (frames - start).min(self.max_block);
+            self.advance(room);
+            let n = room.min(self.stage_limit());
             let k = key.map(|[a, b]| [&a[start..start + n], &b[start..start + n]]);
             let l = &mut first[start..start + n];
             match rest.first_mut() {
@@ -1240,6 +1730,9 @@ impl Plugin for OpenMultiband {
                     r.copy_from_slice(l);
                     self.run(l, r, k);
                 }
+            }
+            if let Some(t) = self.trans.as_mut() {
+                t.elapsed += n;
             }
             start += n;
         }
@@ -1259,10 +1752,11 @@ impl Plugin for OpenMultiband {
     }
 
     fn meters(&self) -> MeterFrame {
+        let c = &self.chains[self.cur];
         let mut m = MeterFrame::SILENT;
-        let band_gr = (0..self.bands_active)
-            .filter(|&b| !self.bands[b].bypass && !self.bands[b].mute)
-            .flat_map(|b| self.bands[b].sections.iter().filter(|s| s.on).map(|s| s.module.meters().reduction_db))
+        let band_gr = (0..c.bands_active)
+            .filter(|&b| !c.bands[b].bypass && !c.bands[b].mute)
+            .flat_map(|b| c.bands[b].sections.iter().filter(|s| s.on).map(|s| s.module.meters().reduction_db))
             .fold(0.0f32, f32::max);
         let lim_gr = if self.limiter.on { self.limiter.module.meters().reduction_db } else { 0.0 };
         m.reduction_db = band_gr.max(lim_gr);
@@ -1497,13 +1991,20 @@ mod tests {
         p.prepare(48_000.0, 256, 2);
         assert!(p.latency() > 0);
         p.set_param("zeroLatency", 1.0);
-        for _ in 0..4 {
+        // The new stack is built over a few blocks first; the latency then drops to zero.
+        for _ in 0..16 {
+            if p.latency() == 0 {
+                break;
+            }
             block(&mut p, &mut vec![0.0; 256], &mut vec![0.0; 256]);
         }
         assert_eq!(p.latency(), 0);
         // Back to lookahead.
         p.set_param("zeroLatency", 0.0);
-        for _ in 0..4 {
+        for _ in 0..16 {
+            if p.latency() > 0 {
+                break;
+            }
             block(&mut p, &mut vec![0.0; 256], &mut vec![0.0; 256]);
         }
         assert!(p.latency() > 0);
@@ -1531,7 +2032,7 @@ mod tests {
             }
         }
         assert_eq!(p.latency(), 0);
-        assert_eq!(p.bands_active, 6);
+        assert_eq!(p.chains[p.cur].bands_active, 6);
         assert!(worst < 0.03, "click step {worst}");
     }
 
@@ -1760,5 +2261,382 @@ mod tests {
             };
             assert!(run(true) == run(false), "{key_name}: the external key runs ahead of the section's audio");
         }
+    }
+
+    /// Stereo steady tones for the switch tests: a 1 kHz and an 80 Hz sine, `t0` samples in.
+    fn tones(t0: usize, n: usize, amp: f32) -> (Vec<f32>, Vec<f32>) {
+        let tau = std::f32::consts::TAU;
+        let l: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = (t0 + i) as f32 / 48_000.0;
+                amp * (0.6 * (tau * 1000.0 * t).sin() + 0.4 * (tau * 80.0 * t).sin())
+            })
+            .collect();
+        let r = l.iter().map(|v| v * 0.8).collect();
+        (l, r)
+    }
+
+    /// The newest `n` samples of the pre-gain output (what a replay copies), per channel, in time order.
+    fn last_pre_gain(p: &OpenMultiband, n: usize) -> [Vec<f32>; 2] {
+        std::array::from_fn(|c| {
+            let d = &p.out_hist[c];
+            let len = d.buf.len();
+            (0..n).map(|i| d.buf[(d.pos + len - n + i) % len]).collect()
+        })
+    }
+
+    /// Zero Latency off: the output repeats the last `lat` samples, then the old chain resumes on its input
+    /// `lat` late. Checked bit for bit against an instance that never switched: its output, `lat` late.
+    #[test]
+    fn zero_latency_off_replays_then_resumes_on_the_same_timeline() {
+        let dip = ms_samples(DIP_MS, 48_000.0);
+        for (n, look) in [(64usize, 0.0f32), (256, 0.0), (512, 0.0), (64, 10.0)] {
+            let make = || {
+                let mut p = OpenMultiband::default();
+                disable_all_dynamics(&mut p);
+                p.set_param("b1.comp.on", 1.0);
+                p.set_param("b1.comp.threshold", -30.0);
+                p.set_param("b1.comp.ratio", 10.0);
+                p.set_param("b1.comp.lookahead", look);
+                p.set_param("zeroLatency", 1.0);
+                p.prepare(48_000.0, n, 2);
+                p
+            };
+            let (mut sw, mut reference) = (make(), make());
+            let t_switch = 24_000 / n * n;
+            let (mut sw_out, mut ref_out) = (Vec::new(), Vec::new());
+            // The sample at which the switch begins (the new stack is built over a few blocks before it).
+            let mut begin = None;
+            for t in (0..t_switch + 6_000).step_by(n) {
+                if t == t_switch {
+                    sw.set_param("zeroLatency", 0.0);
+                }
+                let (mut l, mut r) = tones(t, n, 0.3);
+                block(&mut sw, &mut l, &mut r);
+                sw_out.extend_from_slice(&last_pre_gain(&sw, n)[0]);
+                if begin.is_none() && matches!(sw.trans, Some(tr) if tr.stage != Stage::Build) {
+                    begin = Some(t);
+                }
+                let (mut l, mut r) = tones(t, n, 0.3);
+                block(&mut reference, &mut l, &mut r);
+                ref_out.extend_from_slice(&last_pre_gain(&reference, n)[0]);
+            }
+            let t0 = begin.expect("the switch must begin within the test");
+            assert!(t0 >= t_switch, "the switch begins after the change");
+            let lat = sw.latency();
+            assert!(lat > 0 && reference.latency() == 0, "look {look}: latency {lat}");
+            assert_eq!(sw.switches, 1);
+            let warm = lat + ms_samples(RETOPO_SETTLE_MS, 48_000.0);
+            for t in t0..t0 + dip {
+                assert_eq!(sw_out[t].to_bits(), ref_out[t].to_bits(), "n {n} look {look}: dip sample {t}");
+            }
+            for t in t0 + dip..t0 + lat {
+                assert_eq!(sw_out[t].to_bits(), sw_out[t - lat].to_bits(), "n {n} look {look}: replay sample {t}");
+            }
+            for t in t0 + dip..t0 + warm {
+                assert_eq!(sw_out[t].to_bits(), ref_out[t - lat].to_bits(), "n {n} look {look}: resumed sample {t}");
+            }
+        }
+    }
+
+    /// Band count change with the same latency: the heard stack plays bit for bit until the new one has settled.
+    #[test]
+    fn band_count_switch_keeps_the_heard_stack_until_the_new_one_settles() {
+        for n in [64usize, 256, 512] {
+            let make = || {
+                let mut p = OpenMultiband::default();
+                p.prepare(48_000.0, n, 2);
+                p
+            };
+            let (mut sw, mut reference) = (make(), make());
+            let t_switch = 24_000 / n * n;
+            let (mut sw_out, mut ref_out) = (Vec::new(), Vec::new());
+            for t in (0..t_switch + 12_000).step_by(n) {
+                if t == t_switch {
+                    sw.set_param("bandCount", 2.0); // 4 -> 3 bands
+                }
+                let (mut l, mut r) = tones(t, n, 0.3);
+                block(&mut sw, &mut l, &mut r);
+                sw_out.extend_from_slice(&last_pre_gain(&sw, n)[0]);
+                let (mut l, mut r) = tones(t, n, 0.3);
+                block(&mut reference, &mut l, &mut r);
+                ref_out.extend_from_slice(&last_pre_gain(&reference, n)[0]);
+            }
+            assert_eq!(sw.latency(), reference.latency(), "default settings keep the latency");
+            assert_eq!(sw.chains[sw.cur].bands_active, 3);
+            assert!(sw.trans.is_none(), "the switch has finished");
+            let warm = sw.latency() + ms_samples(RETOPO_SETTLE_MS, 48_000.0);
+            for t in t_switch..t_switch + warm {
+                assert_eq!(sw_out[t].to_bits(), ref_out[t].to_bits(), "n {n}: heard stack sample {t}");
+            }
+        }
+    }
+
+    /// A change back to the heard topology while the other stack is still being built cancels the build: no switch,
+    /// and the heard stack plays bit for bit as if nothing had been asked.
+    #[test]
+    fn a_change_back_during_the_build_cancels_it() {
+        let n = 64usize;
+        let make = || {
+            let mut p = OpenMultiband::default();
+            p.prepare(48_000.0, n, 2);
+            p
+        };
+        let (mut sw, mut reference) = (make(), make());
+        for t in (0..24_000).step_by(n) {
+            if t == 12_000 {
+                sw.set_param("bandCount", 2.0); // 4 -> 3 bands: the build starts
+            }
+            if t == 12_000 + 2 * n {
+                assert!(matches!(sw.trans, Some(tr) if tr.stage == Stage::Build), "a build must be running");
+                sw.set_param("bandCount", 3.0); // back to 4 bands before the build ends
+            }
+            let (mut l, mut r) = tones(t, n, 0.3);
+            let (mut l2, mut r2) = (l.clone(), r.clone());
+            block(&mut sw, &mut l, &mut r);
+            block(&mut reference, &mut l2, &mut r2);
+            assert!(l.iter().zip(&l2).all(|(a, b)| a.to_bits() == b.to_bits()), "block at sample {t}");
+        }
+        assert_eq!(sw.switches, 0, "the build was cancelled, so nothing switched");
+        assert!(sw.trans.is_none());
+        assert_eq!(sw.chains[sw.cur].bands_active, 4);
+    }
+
+    /// The issue 1 reproduction: after a band count, slope or Zero Latency switch the output must not sit at
+    /// exact zero for the new chain's refill time. Every case must stay below 10 silent samples.
+    #[test]
+    fn switches_do_not_mute_the_output() {
+        type Case = (&'static str, f32, f32, Option<(&'static str, f32)>);
+        let cases: [Case; 5] = [
+            ("bandCount", 3.0, 2.0, None),
+            ("xoverSlope", 1.0, 2.0, None),
+            ("zeroLatency", 1.0, 0.0, None),
+            ("zeroLatency", 0.0, 1.0, None),
+            ("zeroLatency", 1.0, 0.0, Some(("b1.comp.lookahead", 10.0))),
+        ];
+        for (param, before, after, look) in cases {
+            for b in [64usize, 256, 512] {
+                let mut p = OpenMultiband::default();
+                if let Some((id, v)) = look {
+                    p.set_param(id, v);
+                }
+                p.set_param(param, before);
+                p.prepare(48_000.0, b, 2);
+                let total = 96_000usize;
+                let switch = 48_000 / b * b;
+                let mut out = Vec::with_capacity(total);
+                let mut t = 0usize;
+                while t < total {
+                    if t == switch {
+                        p.set_param(param, after);
+                    }
+                    let mut l: Vec<f32> = (0..b).map(|i| (std::f64::consts::TAU * 1000.0 * (t + i) as f64 / 48_000.0).sin() as f32 * 0.25).collect();
+                    let mut r = l.clone();
+                    block(&mut p, &mut l, &mut r);
+                    out.extend_from_slice(&l);
+                    t += b;
+                }
+                let (mut run, mut longest) = (0usize, 0usize);
+                for v in &out[switch..] {
+                    run = if v.abs() < 1e-6 { run + 1 } else { 0 };
+                    longest = longest.max(run);
+                }
+                assert!(longest < 10, "{param} {before} -> {after} (look {look:?}), block {b}: {longest} silent samples after the switch");
+            }
+        }
+    }
+
+    /// A switch while the limiter holds gain down must not step the output: the limiter keeps its gain across it.
+    #[test]
+    fn switch_while_the_limiter_reduces_gain_makes_no_step() {
+        let n = 64;
+        let mut p = OpenMultiband::default();
+        disable_all_dynamics(&mut p);
+        p.set_param("b1.gain", 12.0);
+        p.set_param("limit.on", 1.0);
+        p.set_param("limit.ceiling", -12.0);
+        p.set_param("limit.attack", 0.0);
+        p.prepare(48_000.0, n, 2);
+        let t_switch = 24_000;
+        let (mut prev, mut worst_before, mut worst_after, mut reduced) = (0.0f32, 0.0f32, 0.0f32, false);
+        for t in (0..t_switch + 6_000).step_by(n) {
+            if t == t_switch {
+                p.set_param("bandCount", 2.0); // 4 -> 3 bands
+            }
+            let (mut l, mut r) = tones(t, n, 0.9);
+            block(&mut p, &mut l, &mut r);
+            reduced |= p.meters().reduction_db > 1.0;
+            for v in l {
+                let step = (v - prev).abs();
+                prev = v;
+                if t < t_switch {
+                    worst_before = worst_before.max(step);
+                } else if t < t_switch + 3_000 {
+                    worst_after = worst_after.max(step);
+                }
+            }
+        }
+        assert!(reduced, "the limiter must be reducing gain at the switch");
+        assert!(worst_after <= worst_before * 1.1, "step across the switch {worst_after} vs steady {worst_before}");
+    }
+
+    /// Latency that shrinks (4 -> 3 bands, the 10 ms look-ahead band goes): the heard stack plays bit for bit until
+    /// the new one is warm, then the 5 ms dip. The reported latency and the output (`cur`) change in the same host
+    /// block, and the output is never silent for more than a few samples. Checked at 64, 256 and 512 samples.
+    #[test]
+    fn a_shrinking_latency_switch_holds_the_heard_stack_until_the_new_one_is_warm() {
+        let dip = ms_samples(DIP_MS, 48_000.0);
+        for n in [64usize, 256, 512] {
+            let make = || {
+                let mut p = OpenMultiband::default();
+                for b in 1..=3 {
+                    p.set_param(&format!("b{b}.comp.lookahead"), 8.0);
+                }
+                p.set_param("b4.comp.lookahead", 10.0);
+                p.prepare(48_000.0, n, 2);
+                p
+            };
+            let (mut sw, mut reference) = (make(), make());
+            let before = sw.latency();
+            let t_switch = 24_000 / n * n;
+            let (mut sw_out, mut ref_out) = (Vec::new(), Vec::new());
+            let (mut lat, mut cur) = (before, sw.cur);
+            let (mut lat_block, mut cur_block) = (None, None);
+            for (k, t) in (0..t_switch + 16_000).step_by(n).enumerate() {
+                if t == t_switch {
+                    sw.set_param("bandCount", 2.0); // 4 -> 3 bands
+                }
+                let (mut l, mut r) = tones(t, n, 0.3);
+                block(&mut sw, &mut l, &mut r);
+                sw_out.extend_from_slice(&l);
+                let (mut l, mut r) = tones(t, n, 0.3);
+                block(&mut reference, &mut l, &mut r);
+                ref_out.extend_from_slice(&l);
+                if sw.latency() != lat {
+                    lat = sw.latency();
+                    lat_block.get_or_insert(k);
+                }
+                if sw.cur != cur {
+                    cur = sw.cur;
+                    cur_block.get_or_insert(k);
+                }
+            }
+            let after = sw.latency();
+            assert!(after < before, "n {n}: latency {before} -> {after}");
+            assert_eq!(sw.switches, 1, "n {n}");
+            assert!(lat_block.is_some(), "n {n}: the switch must finish within the test");
+            assert_eq!(lat_block, cur_block, "n {n}: the latency and the output switch in different blocks");
+            // The dip starts at least `dip + n` samples before the block that switches the output.
+            let dip_start = cur_block.unwrap() * n;
+            for t in t_switch..dip_start.saturating_sub(dip + n) {
+                assert_eq!(sw_out[t].to_bits(), ref_out[t].to_bits(), "n {n}: heard stack sample {t}");
+            }
+            let (mut run, mut longest) = (0usize, 0usize);
+            for v in &sw_out[t_switch..] {
+                run = if v.abs() < 1e-6 { run + 1 } else { 0 };
+                longest = longest.max(run);
+            }
+            assert!(longest <= 4, "n {n}: {longest} silent samples after the switch");
+        }
+    }
+
+    /// While a switch runs, later requests only replace the wanted topology: five changes make at most one more switch.
+    #[test]
+    fn dragged_values_make_at_most_one_more_switch() {
+        let n = 64;
+        let mut p = OpenMultiband::default();
+        p.prepare(48_000.0, n, 2);
+        for k in 0..400 {
+            let mut l: Vec<f32> = (0..n).map(|i| ((k * n + i) as f32 * 0.02).sin() * 0.3).collect();
+            let mut r = l.clone();
+            if k == 2 {
+                for v in [0.0f32, 1.0, 2.0, 3.0, 4.0] {
+                    p.set_param("bandCount", v); // five values while the first switch runs
+                }
+            }
+            block(&mut p, &mut l, &mut r);
+        }
+        assert!(p.switches <= 2, "switches {}", p.switches);
+        assert!(!p.topology_pending());
+        assert_eq!(p.chains[p.cur].bands_active, 5);
+    }
+
+    /// Reset or prepare in the middle of a switch leaves the state of a fresh instance with the same settings.
+    #[test]
+    fn prepare_and_reset_mid_switch_render_like_a_fresh_instance() {
+        let tone = |t0: usize, n: usize| -> (Vec<f32>, Vec<f32>) { tones(t0, n, 0.3) };
+        let fresh = |sr: f32, n: usize, zero: bool, bands: Option<f32>| {
+            let mut p = OpenMultiband::default();
+            if let Some(b) = bands {
+                p.set_param("bandCount", b);
+            }
+            p.set_param("zeroLatency", if zero { 1.0 } else { 0.0 });
+            p.prepare(sr, n, 2);
+            p
+        };
+        let render = |p: &mut OpenMultiband, n: usize, blocks: usize| -> Vec<f32> {
+            let mut out = Vec::new();
+            for b in 0..blocks {
+                let (mut l, mut r) = tone(b * n, n);
+                block(p, &mut l, &mut r);
+                out.extend_from_slice(&l);
+                out.extend_from_slice(&r);
+            }
+            out
+        };
+        // Renders whole blocks until the running switch is in `stage` (a switch builds its stack over a few blocks).
+        let until = |p: &mut OpenMultiband, n: usize, stage: Stage| {
+            for _ in 0..1000 {
+                if matches!(p.trans, Some(t) if t.stage == stage) {
+                    return;
+                }
+                render(p, n, 1);
+            }
+            panic!("the switch never reached {stage:?}");
+        };
+        // Reset while the other stack is still being built.
+        let mut p = OpenMultiband::default();
+        p.prepare(48_000.0, 128, 2);
+        p.set_param("bandCount", 2.0);
+        render(&mut p, 128, 2);
+        assert!(matches!(p.trans, Some(t) if t.stage == Stage::Build), "a build must be running");
+        p.reset();
+        assert_eq!(render(&mut p, 128, 200), render(&mut fresh(48_000.0, 128, false, Some(2.0)), 128, 200), "reset mid-build");
+
+        // Reset while a band-count change is still settling.
+        let mut p = OpenMultiband::default();
+        p.prepare(48_000.0, 128, 2);
+        p.set_param("bandCount", 2.0);
+        until(&mut p, 128, Stage::Warm);
+        p.reset();
+        assert_eq!(render(&mut p, 128, 200), render(&mut fresh(48_000.0, 128, false, Some(2.0)), 128, 200), "reset mid-warm-up");
+
+        // Reset during a zero-latency-off replay (the latency has grown, the old chain is paused).
+        let mut p = OpenMultiband::default();
+        p.prepare(48_000.0, 128, 2);
+        p.set_param("zeroLatency", 1.0);
+        render(&mut p, 128, 12);
+        assert!(p.trans.is_none(), "zero latency on must have settled");
+        p.set_param("zeroLatency", 0.0);
+        until(&mut p, 128, Stage::Replay);
+        p.reset();
+        assert_eq!(render(&mut p, 128, 200), render(&mut fresh(48_000.0, 128, false, None), 128, 200), "reset mid-replay");
+
+        // Prepare at another rate and block size during the zero-latency dip.
+        let mut p = OpenMultiband::default();
+        p.prepare(48_000.0, 64, 2);
+        p.set_param("zeroLatency", 1.0);
+        until(&mut p, 64, Stage::Dip);
+        p.prepare(96_000.0, 256, 2);
+        assert_eq!(render(&mut p, 256, 80), render(&mut fresh(96_000.0, 256, true, None), 256, 80), "prepare mid-dip");
+
+        // Prepare at another block size while the other stack is still being built.
+        let mut p = OpenMultiband::default();
+        p.prepare(48_000.0, 64, 2);
+        p.set_param("bandCount", 2.0);
+        render(&mut p, 64, 2);
+        assert!(matches!(p.trans, Some(t) if t.stage == Stage::Build), "a build must be running");
+        p.prepare(96_000.0, 256, 2);
+        assert_eq!(render(&mut p, 256, 80), render(&mut fresh(96_000.0, 256, false, Some(2.0)), 256, 80), "prepare mid-build");
     }
 }
