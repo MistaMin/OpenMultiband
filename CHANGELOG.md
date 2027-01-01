@@ -15,8 +15,10 @@
   with any setting of Zero Latency and Look-Ahead. It was shifted by the difference from the defaults (10 ms with Zero
   Latency on, in the VST3 more), and in the Audio Unit it could jump into place in the middle.
 - Key Boost: a sudden jump in frequency (such as 10 kHz to 100 Hz with 6 dB of boost) no longer makes a section react to
-  a level that is not there, and fast jumping no longer stops the section until it is reset. Fixed settings sound the
-  same. While Key Boost, Boost Freq or Boost Q move, a section can react differently from 1.0.1.
+  a level that is not there, and fast jumping no longer stops the section until it is reset. Turned up again from 0 dB, it
+  no longer starts with the level of the moment it was turned off, which could keep a Compressor at work or a Gate open
+  for seconds. Fixed settings sound the same. While Key Boost, Boost Freq or Boost Q move, a section can react differently
+  from 1.0.1.
 - Audio Unit, AAX and LV2: the first moment of playback or a render runs on the session's settings, where it could run on
   the defaults.
 - Audio Unit: a change made before the host starts the audio is kept in the saved session.
@@ -47,8 +49,9 @@
 - With Auto Gain on, playback keeps the gain it has learned from one start to the next, where every press of play
   started measuring again. Every export still starts the same, whatever was played before it.
 - With Auto Gain on, the sound no longer comes back too loud after Solo (up to 6 dB), after a pause, or after all bands
-  were muted (up to 7 dB after 5 s, 21 dB after 20 s). While a band is soloed the gain holds, so that band is heard at its
-  own level, where it was raised towards the level of the whole mix.
+  were muted (up to 7 dB after 5 s, 21 dB after 20 s), and the first moment after a start is no longer too loud (up to
+  5 dB). While a band is soloed the gain holds, so that band is heard at its own level, where it was raised towards the
+  level of the whole mix.
 - The audio processing needs about 1.9 times less CPU than 1.0.1, on average over the settings measured on an Apple M1.
   The sound, the meters and the latency do not change with it.
 - The editor needs about 6 times less CPU than 1.0.1 while sound plays. With no sound playing, it needs about 75 times

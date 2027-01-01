@@ -9,6 +9,7 @@
 
 use openplugin::core::Unit;
 use openplugin::dri::goodlookindri::color::Color as C;
+use openplugin::dri::goodlookindri::hardware::device_scale;
 use openplugin::dri::goodlookindri::scene::{Point, Rect, Scene};
 use goodlookindri_shell::text;
 use openplugin::dri::{Area, Control, ControlKind};
@@ -765,12 +766,12 @@ pub fn curve(s: &mut Scene, points: Vec<Point>, c: C, width: f32) {
 
 /// A filled area between a polyline and a horizontal base line at `base_y`.
 pub fn area(s: &mut Scene, points: &[Point], base_y: f32, c: C) {
-    columns(s, points, None, base_y, c);
+    columns(s, points, None, base_y, c, device_scale());
 }
 
 /// A filled area between two polylines.
 pub fn between(s: &mut Scene, upper: &[Point], lower: &[Point], c: C) {
-    columns(s, upper, Some(lower), 0.0, c);
+    columns(s, upper, Some(lower), 0.0, c, device_scale());
 }
 
 /// The y of a polyline sorted by x at `x`; `i` walks forward with x.
@@ -785,10 +786,10 @@ fn y_at(pts: &[Point], i: &mut usize, x: f32) -> f32 {
     a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x)).clamp(0.0, 1.0)
 }
 
-/// Fills between `upper` and `lower` (or the line `base_y`) one device-pixel column at a time:
+/// Fills between `upper` and `lower` (or the line `base_y`) one device-pixel column at a time (`scale` of them to a point):
 /// each column is a small rectangle on whole pixels, so neighbours meet without a seam and the
 /// cost is the area filled. Points not sorted by x fall back to one polygon.
-fn columns(s: &mut Scene, upper: &[Point], lower: Option<&[Point]>, base_y: f32, c: C) {
+fn columns(s: &mut Scene, upper: &[Point], lower: Option<&[Point]>, base_y: f32, c: C, scale: f32) {
     // A trace drawn newest-first runs right to left: take it the other way round.
     let forward = |p: &[Point]| -> Vec<Point> { if p.len() >= 2 && p[0].x > p[p.len() - 1].x { p.iter().rev().copied().collect() } else { p.to_vec() } };
     let (upper, lower) = (&forward(upper)[..], lower.map(forward));
@@ -811,7 +812,7 @@ fn columns(s: &mut Scene, upper: &[Point], lower: Option<&[Point]>, base_y: f32,
         s.fill_poly(poly, c, c);
         return;
     }
-    let k = openplugin::dri::goodlookindri::hardware::device_scale().max(1.0);
+    let k = scale.max(1.0);
     let (mut x0, mut x1) = (upper[0].x, upper[upper.len() - 1].x);
     if let Some(l) = lower {
         (x0, x1) = (x0.max(l[0].x), x1.min(l[l.len() - 1].x));
@@ -909,9 +910,9 @@ mod tests {
         let col = C(0x802e_8bff);
         let bg = C(0xff10_1216);
 
-        openplugin::dri::goodlookindri::hardware::set_device_scale(scale);
+        // Not `area`: it reads the device scale, which all tests share and some of them change at any moment.
         let mut s_col = Scene::new();
-        area(&mut s_col, &pts, base_y, col);
+        columns(&mut s_col, &pts, None, base_y, col, scale);
         let mut fb_col = Framebuffer::new(fw, fh);
         fb_col.clear(bg);
         fb_col.replay(&s_col, scale);
@@ -938,7 +939,7 @@ mod tests {
         // Seam check on a flat translucent band: every pixel across a row inside it must match.
         let flat: Vec<Point> = (0..32).map(|i| Point::new(20.0 + 200.0 * i as f32 / 31.0, 30.0)).collect();
         let mut s_flat = Scene::new();
-        area(&mut s_flat, &flat, 90.0, col);
+        columns(&mut s_flat, &flat, None, 90.0, col, scale);
         let mut fb_flat = Framebuffer::new(fw, fh);
         fb_flat.clear(bg);
         fb_flat.replay(&s_flat, scale);
