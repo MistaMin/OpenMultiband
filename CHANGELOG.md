@@ -1,15 +1,27 @@
 # Changelog
 
-## Unreleased
+## 1.0.2 (unreleased)
 
+- CLAP: the sidechain input is there from the start, so a host that never asks for another input layout (REAPER) offers
+  it for the external key. With nothing connected the plugin works as before.
+- External key: every section of a band reacts in step with the key. A section after others reacted early, by their delay
+  (4 to 8 ms at the defaults, nothing with Zero Latency on). The internal key is unchanged.
+- Changing the band count, the crossover slope or Zero Latency during playback no longer mutes the output for a moment: the
+  old and the new setting cross-fade, and where the plugin's latency changes, the sound dips for 10 ms.
+- CLAP: a render that starts the moment a session opens (a render queue, the command line) is in time with any setting of
+  Zero Latency and Look-Ahead. It was shifted by the difference from the defaults (10 ms with Zero Latency on).
 - Key Boost: a large, sudden jump down in frequency (such as 10 kHz to 100 Hz with 6 dB of boost) no longer
   makes a section react to a level that is not there, and fast jumping no longer stops the section until it is
   reset. Fixed settings sound exactly the same. Fast sweeps down across most of the range can sound different
   too, as can smaller jumps down at very high boost and large jumps down with a cut.
-- Builds against OpenPluginSDK 5fd88a8. The sound, the parameters and saved sessions are unchanged, except as listed below.
+- Audio Unit, AAX and LV2: the first moment of playback or a render runs on the session's settings, where it could run on
+  the defaults.
+- Audio Unit: a change made before the host starts the audio is kept in the saved session.
+- AAX: the external key stays in step in host blocks over 2048 samples.
 - VST3: a value sent at the first sample of playback or a render is in place from that sample, where the first
   moments could run on the previous value.
 - An offline render no longer lets a block through unprocessed when the host saves in a loop on a busy machine.
+- Windows: the editor keeps its size when it moves to a display with another scale.
 - Linux: the editor opens at the right size on high-resolution screens, following the host's scale.
 - Linux LV2: the editor shows its meters in REAPER, which gives the engine handle only to an editor that requires it.
 - Windows: a tooltip hides when the wheel or a key changes the value, and the next one shows the new value.
@@ -22,6 +34,8 @@
   and Escape no longer opens a second menu.
 - Windows and Linux: a control's hover highlight clears when the pointer leaves the editor.
 - Times below 1 ms show two decimals.
+- The labels of bands 1 and 2 on the spectrum are easier to read in the Light, Paper and Rose themes, and a curve no longer
+  covers the threshold label.
 - With Auto Gain on, playback keeps the gain it has learned from one start to the next, where every press of play
   started measuring again. Every export still starts the same, whatever was played before it.
 - The audio processing needs about 1.9 times less CPU than 1.0.1, on average over the settings measured on an Apple M1.
@@ -33,6 +47,7 @@
 - The spectrum displays show the louder of the two channels at each frequency. Sound that is only in the stereo sides was
   missing from them, and sound in one channel read 6 dB low. Mono and centred sound reads as before, wide stereo sound reads
   higher (about 4 dB when the channels have nothing in common). The sound of the plugin is unchanged.
+- Builds against OpenPluginSDK f97d37a. Parameters and saved state are unchanged.
 
 ## 1.0.1 (2026-11-29)
 

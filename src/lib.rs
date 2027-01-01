@@ -218,8 +218,9 @@ pub static INFO: LazyLock<PluginInfo> = LazyLock::new(|| {
 });
 
 static LAYOUTS: &[IoConfig] = &[
-    IoConfig::STEREO,
+    // First: a CLAP host that never switches layouts (REAPER) stays on this one, and has no sidechain input otherwise.
     IoConfig { input: SpeakerLayout::Stereo, output: SpeakerLayout::Stereo, sidechain: Some(SpeakerLayout::Stereo) },
+    IoConfig::STEREO,
     IoConfig { input: SpeakerLayout::Stereo, output: SpeakerLayout::Stereo, sidechain: Some(SpeakerLayout::Mono) },
 ];
 
