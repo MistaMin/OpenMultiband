@@ -87,7 +87,8 @@ pub struct Spectrum {
     smooth: f32,
     decay_db_s: f32,
     bins: (f32, Vec<(usize, usize)>),
-    last: Vec<f32>,
+    /// The windowed samples of both channels behind `level`.
+    last: [Vec<f32>; 2],
     level: Vec<f32>,
 }
 
@@ -97,7 +98,7 @@ impl Spectrum {
     pub fn new(size: usize, bands: usize, lo: f32, hi: f32) -> Self {
         let size = size.next_power_of_two();
         let window = (0..size).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / size as f32).cos()).collect();
-        Self { lo, hi, db: vec![SPECTRUM_FLOOR; bands], window, re: vec![0.0; size], im: vec![0.0; size], smooth: 6.0, decay_db_s: 40.0, bins: (f32::NAN, Vec::new()), last: Vec::new(), level: Vec::new() }
+        Self { lo, hi, db: vec![SPECTRUM_FLOOR; bands], window, re: vec![0.0; size], im: vec![0.0; size], smooth: 6.0, decay_db_s: 40.0, bins: (f32::NAN, Vec::new()), last: Default::default(), level: Vec::new() }
     }
 
     /// No peak hold: every update reads the newest window as it is (for comparing two spectra).
@@ -112,35 +113,34 @@ impl Spectrum {
         self.lo * (self.hi / self.lo).powf(i as f32 / n as f32)
     }
 
-    /// Takes the newest samples (L and R are averaged when both given) and updates the bands.
+    /// Takes the newest samples and updates the bands: at each frequency the louder of the two channels, so
+    /// what only one of them or only the stereo sides carry shows too.
     pub fn update(&mut self, left: &[f32], right: Option<&[f32]>, sample_rate: f32, dt: f32) {
         let size = self.re.len();
         let take = left.len().min(size);
         let off = left.len() - take;
-        self.im.fill(0.0);
+        // Two real signals in one FFT: left as its real part, right as its imaginary part.
         match right {
             Some(r) if take == size && r.len() >= left.len() => {
-                for (((re, w), l), r) in self.re.iter_mut().zip(&self.window).zip(&left[off..]).zip(&r[off..]) {
-                    *re = 0.5 * (l + r) * w;
+                for ((((re, im), w), l), r) in self.re.iter_mut().zip(&mut self.im).zip(&self.window).zip(&left[off..]).zip(&r[off..]) {
+                    (*re, *im) = (l * w, r * w);
                 }
             }
             _ => {
                 for i in 0..size {
-                    let s = if i < size - take {
-                        0.0
+                    let (l, r) = if i < size - take {
+                        (0.0, 0.0)
                     } else {
                         let j = off + i - (size - take);
-                        match right {
-                            Some(r) => 0.5 * (left[j] + r.get(j).copied().unwrap_or(0.0)),
-                            None => left[j],
-                        }
+                        (left[j], right.and_then(|r| r.get(j)).copied().unwrap_or(0.0))
                     };
-                    self.re[i] = s * self.window[i];
+                    (self.re[i], self.im[i]) = (l * self.window[i], r * self.window[i]);
                 }
             }
         }
         // Same rate and windowed bits mean the FFT and every band level are identical; only the decay moves db.
-        let same = self.bins.0 == sample_rate && self.last.len() == size && self.last.iter().zip(&self.re).fold(0, |d, (a, b)| d | (a.to_bits() ^ b.to_bits())) == 0;
+        let differs = |last: &[f32], now: &[f32]| last.len() != now.len() || last.iter().zip(now).fold(0, |d, (a, b)| d | (a.to_bits() ^ b.to_bits())) != 0;
+        let same = self.bins.0 == sample_rate && !differs(&self.last[0], &self.re) && !differs(&self.last[1], &self.im);
         let fall = self.decay_db_s * dt.max(0.0);
         if same {
             for (db, &level) in self.db.iter_mut().zip(&self.level) {
@@ -148,11 +148,13 @@ impl Spectrum {
             }
             return;
         }
-        self.last.clone_from(&self.re);
+        self.last[0].clone_from(&self.re);
+        self.last[1].clone_from(&self.im);
         self.level.resize(self.db.len(), 0.0);
         fft(&mut self.re, &mut self.im);
-        // Power per bin, scaled so a full-scale sine reads 0 dB (Hann has gain 0.5).
-        let norm = 16.0 / (size as f32 * size as f32);
+        // Power per bin, scaled so a full-scale sine reads 0 dB (Hann has gain 0.5). With a = X[k] and
+        // b = X[size - k] the left channel has |a + conj b|^2 / 4 and the right one |a - conj b|^2 / 4.
+        let norm = 4.0 / (size as f32 * size as f32);
         let half = size / 2;
         let bin_hz = sample_rate / size as f32;
         if self.bins.0 != sample_rate {
@@ -171,7 +173,8 @@ impl Spectrum {
             let (lo, hi) = self.bins.1[b];
             let mut p = 0.0f32;
             for k in lo..=hi {
-                p = p.max(self.re[k] * self.re[k] + self.im[k] * self.im[k]);
+                let (a, b) = ((self.re[k], self.im[k]), (self.re[size - k], self.im[size - k]));
+                p = p.max(a.0 * a.0 + a.1 * a.1 + b.0 * b.0 + b.1 * b.1 + 2.0 * (a.0 * b.0 - a.1 * b.1).abs());
             }
             let level = (10.0 * (p * norm).max(1e-14).log10()).max(SPECTRUM_FLOOR);
             self.level[b] = level;
@@ -200,6 +203,27 @@ mod tests {
         assert!(peak > -2.0 && peak < 1.0, "peak {peak} dB");
         let far = s.db[s.db.len() - 5];
         assert!(far < -60.0, "far band {far}");
+    }
+
+    /// Sound in one channel only, or only in the stereo sides (opposite signals), reads like the same sound in both.
+    #[test]
+    fn one_channel_and_the_sides_read_like_both() {
+        let sr = 48_000.0;
+        let tone = |hz: f32, gain: f32| -> Vec<f32> { (0..4096).map(|i| gain * (2.0 * PI * hz * i as f32 / sr).sin()).collect() };
+        let read = |l: &[f32], r: &[f32], hz: f32| {
+            let mut s = Spectrum::new(4096, 120, 20.0, 20_000.0);
+            s.update(l, Some(r), sr, 0.0);
+            (0..120).filter(|&i| (s.freq(i) / hz - 1.0).abs() < 0.1).map(|i| s.db[i]).fold(SPECTRUM_FLOOR, f32::max)
+        };
+        let (x, minus, none, other) = (tone(1000.0, 0.5), tone(1000.0, -0.5), vec![0.0; 4096], tone(5000.0, 0.05));
+        let both = read(&x, &x, 1000.0);
+        assert!((both + 6.0).abs() < 1.0, "both: {both} dB");
+        for (what, l, r) in [("left", &x, &none), ("right", &none, &x), ("sides", &x, &minus), ("another tone right", &x, &other)] {
+            let level = read(l, r, 1000.0);
+            assert!((level - both).abs() < 0.01, "{what}: {level} dB, both: {both} dB");
+        }
+        let quiet = read(&x, &other, 5000.0);
+        assert!((quiet - both + 20.0).abs() < 0.1, "5 kHz, 20 dB softer, on the right only: {quiet} dB");
     }
 
     /// Reference implementation of the old FFT (before precomputed plan) for bit-identical comparison.
@@ -254,7 +278,7 @@ mod tests {
         }
     }
 
-    /// The old Spectrum::update, before precomputed tables, kept to compare bits against.
+    /// Spectrum::update without precomputed tables and without skipping, kept to compare bits against.
     struct Old {
         lo: f32,
         hi: f32,
@@ -283,20 +307,16 @@ mod tests {
             let take = left.len().min(size);
             let off = left.len() - take;
             for i in 0..size {
-                let s = if i < size - take {
-                    0.0
+                let (l, r) = if i < size - take {
+                    (0.0, 0.0)
                 } else {
                     let j = off + i - (size - take);
-                    match right {
-                        Some(r) => 0.5 * (left[j] + r.get(j).copied().unwrap_or(0.0)),
-                        None => left[j],
-                    }
+                    (left[j], right.and_then(|r| r.get(j)).copied().unwrap_or(0.0))
                 };
-                self.re[i] = s * self.window[i];
-                self.im[i] = 0.0;
+                (self.re[i], self.im[i]) = (l * self.window[i], r * self.window[i]);
             }
             fft_old(&mut self.re, &mut self.im);
-            let norm = 16.0 / (size as f32 * size as f32);
+            let norm = 4.0 / (size as f32 * size as f32);
             let half = size / 2;
             let bin_hz = sample_rate / size as f32;
             let fall = self.decay_db_s * dt.max(0.0);
@@ -307,7 +327,8 @@ mod tests {
                 let (lo, hi) = (lo.clamp(1, half - 1), hi.clamp(1, half - 1));
                 let mut p = 0.0f32;
                 for k in lo..=hi.max(lo) {
-                    p = p.max(self.re[k] * self.re[k] + self.im[k] * self.im[k]);
+                    let (a, b) = ((self.re[k], self.im[k]), (self.re[size - k], self.im[size - k]));
+                    p = p.max(a.0 * a.0 + a.1 * a.1 + b.0 * b.0 + b.1 * b.1 + 2.0 * (a.0 * b.0 - a.1 * b.1).abs());
                 }
                 let level = (10.0 * (p * norm).max(1e-14).log10()).max(SPECTRUM_FLOOR);
                 let old = self.db[b];
@@ -324,7 +345,9 @@ mod tests {
         let tone = |hz: f32, phase: f32| -> Vec<f32> { (0..size).map(|i| (2.0 * PI * hz * i as f32 / sr + phase).sin()).collect() };
         let a = [tone(440.0, 0.0), tone(440.0, 0.7)];
         let b = [tone(5_000.0, 0.0), tone(120.0, 1.3)];
-        let steps: [&[Vec<f32>; 2]; 5] = [&a, &a, &b, &b, &a];
+        // Against `a` only the right channel is new.
+        let c = [a[0].clone(), b[1].clone()];
+        let steps: [&[Vec<f32>; 2]; 6] = [&a, &a, &b, &b, &a, &c];
         for dt in [1.0 / 60.0, 0.0] {
             for stereo in [false, true] {
                 let mut s = Spectrum::new(size, bands, 20.0, 20_000.0);

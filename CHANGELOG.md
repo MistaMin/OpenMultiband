@@ -30,6 +30,9 @@
   less while the pointer moves over buttons or a band's gain changes. The picture does not change with it.
 - With no sound playing and nothing moving, the editor no longer redraws, where it drew every frame. Two open editors at
   different window scales still redraw.
+- The spectrum displays show the louder of the two channels at each frequency. Sound that is only in the stereo sides was
+  missing from them, and sound in one channel read 6 dB low. Mono and centred sound reads as before, wide stereo sound reads
+  higher (about 4 dB when the channels have nothing in common). The sound of the plugin is unchanged.
 
 ## 1.0.1 (2026-11-29)
 
