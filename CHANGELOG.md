@@ -50,8 +50,9 @@
   started measuring again. Every export still starts the same, whatever was played before it.
 - With Auto Gain on, the sound no longer comes back too loud after Solo (up to 6 dB), after a pause, or after all bands
   were muted (up to 7 dB after 5 s, 21 dB after 20 s), and the first moment after a start is no longer too loud (up to
-  5 dB). While a band is soloed the gain holds, so that band is heard at its own level, where it was raised towards the
-  level of the whole mix.
+  5 dB). While a band is soloed the gain holds, so that band is heard at its own level, where it was brought to the level of
+  the whole mix. In a session opened with a band soloed the gain is 0 dB until Solo is off, so that band can be up to 24 dB
+  quieter or louder than in 1.0.1.
 - The audio processing needs about 1.9 times less CPU than 1.0.1, on average over the settings measured on an Apple M1.
   The sound, the meters and the latency do not change with it.
 - The editor needs about 6 times less CPU than 1.0.1 while sound plays. With no sound playing, it needs about 75 times

@@ -9,8 +9,8 @@ The bundles are built from that code on the owner's Mac (Apple silicon, macOS 15
 all five formats, signed ad hoc. Windows x64 and Linux x86_64: GitHub Actions run 53169660743 on b451710. Its first try on
 Linux stopped at that test, the second passed.
 
-The REAPER part and the rows that name 1576395 come from that commit, before the repairs below. They have to be run again
-with a build of b451710 or later.
+The checks in hosts ran again after the repairs below, with the finished bundles of 5d4bc81, which is b451710 with the texts
+and the test named above.
 
 Signing, notarization, the installers and the checks of the signed bundles follow when the owner releases it.
 
@@ -37,7 +37,7 @@ A second round of tests on the finished plug-in (7351b49, the same code as 15763
 | Key Boost jumps from 10 kHz to 100 Hz with 6 dB: the section reacts to a level that is not there | Compressor 18 -> 1.9 dB, Gate 30 -> 8.3 dB (a 1 kHz tone) | a7c33dd | `a_frequency_jump_shows_no_level_that_is_not_there`, `endless_jumps_stay_bounded_and_settle`, `fixed_settings_match_the_biquad` |
 | Key Boost turned to 0 dB while a loud tone plays, and up again later: the section reacts to that tone | 20 cases with quiet sound: Compressor 35 dB too quiet for up to 3.1 s, Gate open for up to 4.3 s, De-Expander 7 dB too quiet for up to 5.2 s -> 0.0 dB in all four sections | b451710 | `boosts_its_frequency_and_leaves_the_rest` |
 | Zero Latency, band count or slope switched: every section starts again at rest | the 30 cases of the test: 2 to 39 dB off -> at most 1.0 dB; in 1.0.1 a Compressor was up to 10.3 dB too loud | a7c33dd | `a_switch_keeps_the_gain_of_every_section`, `zero_latency_write_during_a_band_grow_reports_inside_the_window` |
-| The CLAP has no sidechain in REAPER 7.79 | number 0 is plain stereo -> has the sidechain | a7c33dd | `layout_numbers_stay` |
+| The CLAP has no sidechain in REAPER 7.79 | number 0 is plain stereo -> has the sidechain. In REAPER 7.79 on a second Mac (M1) it works: 14 checks, all passed | a7c33dd | `layout_numbers_stay` |
 | The labels B1 to B6 can't be read while sound plays | contrast 1.6:1 in Light -> above 4.5:1 in all seven themes | 900cd06 | `band_tags_read_over_a_loud_spectrum` |
 | A faded switch looks off when it is on | -> shows its value in grey | 900cd06 | `faded_switches_show_their_value` |
 | VST3 and Audio Unit report no tail; the sound rings on for 16 ms, at low crossovers 490 ms | 0 and none -> 600 ms | 900cd06 | `every_build_passes_the_tail_on` |
@@ -70,16 +70,21 @@ Left as it is:
 | Finished bundles: five formats, both slices, minos 11.0, version 1.0.2, signatures whole | PASS |
 | Tail the finished bundles report: VST3, Audio Unit, CLAP | 600 ms each (7351b49: 0, none, 600 ms) |
 | Layouts of the finished CLAP, by number: channels of the sidechain | 0: 2, 1: 2, 2: 1, 3: none; it starts with 0 |
-| auval | 1576395: PASS, 615 checks; 7 warnings of the two known kinds (Tail Time; a default of -0.000000) |
-| pluginval strictness 10 without its window tests | finished bundles: PASS for VST3 and LV2. 1576395: PASS for the AU, which warns "Disabling non-main buses failed", as 1.0.1 does |
+| auval, finished bundle | PASS, 616 checks; 6 known warnings (a default of -0.000000). 1.0.1 and 1576395 got one more, for the missing tail |
+| pluginval strictness 10 without its window tests | finished bundles: PASS for VST3, LV2 and the AU, which warns "Disabling non-main buses failed", as 1.0.1 does |
 | clap-validator, finished bundle | 34 passed, 0 failed, 10 skipped |
 | AAX Validator, finished bundle | 6 of 6; known warning (gaps between registered fields) |
+| 40 sessions with settings at random, saved by 1.0.1 and opened by 1.0.2, and the other way round (the finished VST3 in a small host without a window) | every value comes back; both save the same bytes |
+| 592 controls changed before the audio starts, then saved (the finished AU, same host) | none lost |
+| A value sent at the first sample (the finished VST3, same host) | in place from that sample: 276 controls change the sound there, and none of them is late |
+| Saving without a pause while sound plays and 16 threads keep the Mac busy (the same) | 88,971 saves in 30 s, every sample the same |
+| Every control in the editor: it is on a page, its picture changes with its value, and the mouse moves its own parameter and no other (5d4bc81, a test without a host) | 592 of 592 |
 | Pictures in the manual | 8 of 8 made again from today's editor |
 
 ## In REAPER, beside 1.0.1
 
-1576395 in REAPER 7.80, hidden, 48 kHz, no audio device (for the last two rows a silent virtual one). 1.0.1 came from
-its installer. Which file was loaded was read from the process.
+The finished bundles of 5d4bc81 in REAPER 7.80, hidden, 48 kHz, no audio device (for the two rows with sound playing a
+silent virtual one). 1.0.1 came from its installer. Which file was loaded was read from the process.
 
 | Check | VST3 | CLAP | AU | LV2 |
 |---|---|---|---|---|
@@ -91,9 +96,18 @@ its installer. Which file was loaded was read from the process.
 | Four sessions of 1.0.1 with settings at random: values that come back | all | all | all | all |
 | The same sessions, opened and rendered: how far off in time, 1.0.1 -> 1.0.2 | up to 1481 samples -> 0 | up to 989 samples -> 0 | up to 989 samples -> 0 | 0 -> 0 |
 | The same sessions, Auto Gain off and the start past: difference from 1.0.1 | -221, -222, -221, -215 dB | -221, -222, -225, -219 dB (external keys set to Internal) | -221, -222, -221, -219 dB | -221, -222, -221, -219 dB |
+| Zero Latency and Look-Ahead moved by automation: loudest moment beside a render without it | +0.0 dB | +0.0 dB | +0.0 dB | +0.0 dB |
 | The editor's first pictures (from 0.1 to 1.9 s after it opens) beside a later one: pixels in another colour, 1.0.1 -> 1.0.2 | 94 % -> 0 % | 94 % -> 0 % | 94 % -> 0 % | 94 %, and it stays -> 0 % |
 | Noise plays while the editor is open: how much of its picture moves, 1.0.1 -> 1.0.2 | 17 % -> 17 % | 17 % -> 17 % | 17 % -> 17 % | 0 % -> 17 % |
 | While it plays: the window closed and opened five times, the plug-in switched offline and back, and removed, with its window open | PASS | PASS | PASS | PASS |
+| 139 of the 592 controls moved: heard, and, if they are on the window's first page, shown; saved and reopened; the window opened and reopened (9 checks) | PASS (own name) | PASS | PASS | PASS |
+| The same in OpenGrid9, which has no window there (6 checks) | PASS (own name) | not a CLAP host | PASS (own name) | PASS (own name) |
+
+The 139 are every global control, Gain, Solo, Mute and Bypass of every band, the four sections of band 1, and one control each
+of bands 5 and 6. All 592 passed the same checks with 7351b49, in REAPER in the four formats and in OpenGrid9 in three. "Own
+name": a build of the same commit with a name and ids of its own, so that it loads beside the installed 1.0.1. Not heard in
+the sweeps, for a reason: the Key Source controls, because nothing is connected to the sidechain there (the external key has
+rows of its own).
 
 In time means one sample, which the crossover adds in every build. Times below 1 ms show two decimals now, so 13 defaults
 read differently (`0.00 ms` for `0.0 ms`); the values are the same.
@@ -104,7 +118,9 @@ In 1.0.1 the same external key test failed for the sections after the first: -47
 
 - **The start of a render.** 1.0.1 began every render on its default settings, and early or late when the delay was not the
   default one; the AU could jump into place in the middle. Auto Gain learned from that start, so a render differs at first:
-  at worst 12 dB below the sound in the first half second, 48 dB in the second, 60 dB in the fifth.
+  at worst 7 dB below the sound in the first half second, 32 dB in the second, 42 dB in the fifth (1.0.1 moved into place; the
+  half seconds in which it jumped are left out). That is a session with Auto Gain on, which was up to 5 dB too loud for a
+  moment; from the second half second on its level is that of 1.0.1 within 0.2 dB.
 - **External key with nothing connected.** In REAPER, such a section of the 1.0.1 CLAP used its own input. It hears silence
   now, as in the VST3 of both versions. Set to Internal, such keys sound as in 1.0.1 (each section alone and all four
   together, -211 dB or better).
@@ -112,7 +128,10 @@ In 1.0.1 the same external key test failed for the sections after the first: -47
   every section off.
 - **Auto Gain with Solo, pauses and all bands muted.** The gain holds while nothing is heard and while Solo hides a band. A
   soloed band is therefore quieter than in 1.0.1: by 2.5 to 6 dB in noise, after 5 to 20 s of Solo. In a session opened with
-  a band soloed, and in a render of it, the gain is 0 dB until Solo is let go.
+  a band soloed, and in a render of it, the gain is 0 dB until Solo is let go, where 1.0.1 brought the band to the level of
+  the whole input. With pink noise and the Compressor at work in all four bands (-30 dB, 4:1, one band soloed) that is 19 dB
+  quieter without make-up and 7 dB with 12 dB of it. Where the processing adds more level than Solo takes away it is louder:
+  of 13 such sessions with settings at random, 6 were 13 to 24 dB louder and 7 up to 24 dB quieter.
 - **Key Boost while it moves.** A section can react differently while Key Boost, Boost Freq or Boost Q move, and after Key
   Boost comes back from 0 dB.
 - **The moment after a switch** of Zero Latency, band count or slope: the sections keep their gain.
@@ -126,7 +145,5 @@ In 1.0.1 the same external key test failed for the sections after the first: -47
 
 ## Not run here
 
-- The sweep over every parameter (heard and shown), save and reopen, editor open and close in REAPER; OpenGrid9: a QA run of
-  its own on this branch.
-- On the finished bundles: REAPER, auval, and pluginval for the Audio Unit, which need the plug-in installed.
-- Pro Tools (1.0.0 Beta was checked there), Logic Pro (not installed), any host on Windows and Linux.
+- The signed bundles and the installers, which do not exist yet.
+- Pro Tools (1.0.0 Beta was checked there), Logic Pro (not installed), any host on Windows and Linux, a Mac with an Intel processor.
