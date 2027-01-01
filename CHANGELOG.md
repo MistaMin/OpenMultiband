@@ -3,7 +3,9 @@
 ## 1.0.2 (unreleased)
 
 - CLAP: the sidechain input is there from the start, so a host that never asks for another input layout (REAPER) offers
-  it for the external key. With nothing connected the plugin works as before.
+  it for the external key. A CLAP session with a key set to External used the section's own input until now; it listens
+  to the sidechain now, and hears silence while nothing is connected, as the VST3 does. Set such a key to Internal to keep
+  the old sound.
 - External key: every section of a band reacts in step with the key. A section after others reacted early, by their delay
   (4 to 8 ms at the defaults, nothing with Zero Latency on). The internal key is unchanged.
 - Changing the band count, the crossover slope or Zero Latency during playback no longer mutes the output for a moment: the

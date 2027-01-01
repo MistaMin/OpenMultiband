@@ -1,32 +1,33 @@
-# OpenMultiband 1.0.1
+# OpenMultiband 1.0.2
 
-Bug-fix release of **OpenMultiband**, the 1-to-6-band Linkwitz-Riley multiband dynamics processor by OpenGrid.
-No parameters, defaults or saved-state formats changed: sessions made with 1.0.0 Beta open unchanged.
+Update of **OpenMultiband**, the 1-to-6-band Linkwitz-Riley multiband dynamics processor by OpenGrid.
+No parameters, defaults or saved-state formats changed: sessions made with 1.0.1 and 1.0.0 Beta open unchanged.
 
-## Fixes
+## What is new
 
-- A host call with no audio channels no longer breaks the next mono call.
-- A sidechain signal holding NaN or infinite samples no longer freezes or silences a band.
-- Reset (transport restart, offline bounce) now also settles Auto Gain, Delta, the Solo / Mute fades and the key hold, so a bounce after a reset matches a fresh instance.
-- Where two crossover handles have crossed, clicking grabs the handle drawn under the mouse.
-- Closing the editor or losing focus during a Band Link drag ends the host gestures of every linked band.
-- The level history keeps short peaks on 60 Hz and 120 Hz displays.
-- Auto Gain flushes denormal numbers, so long silences cost no extra CPU on Intel Macs.
-- The latency buffer is sized from the real processing chain, so it is long enough at every sample rate.
-- The Audio Unit offers its sidechain input from the start, so a host that only reads the input count shows it.
-- On macOS, a control's hover highlight clears when the pointer leaves the editor.
+- **CLAP with a sidechain:** the external key has its input from the start, also in hosts that never ask a plugin for another input layout (REAPER). A CLAP session with a key set to External used the section's own input until now. It listens to the sidechain now, and hears silence while nothing is connected, as the VST3 does: set such a key to Internal to keep the old sound.
+- **External key in step:** every section of a band reacts to the key at the right moment. A section after others reacted 4 to 8 ms early at the defaults. Sessions that use an external key with look-ahead on can sound different for that reason; the internal key is unchanged.
+- **Renders in time:** a render that starts the moment a session opens (a render queue, the command line) is in time in the CLAP and the VST3 with any setting of Zero Latency and Look-Ahead, and starts on the session's own settings.
+- **Changes while playing:** changing the band count, the crossover slope or Zero Latency no longer mutes the output for a moment.
+- **Key Boost:** a large, sudden jump down in frequency no longer makes a section react to a level that is not there, or stop until a reset.
+- **Auto Gain:** every export starts the same. A second CLAP export began with the gain learned in the first.
+- **Less work for the computer:** the audio needs about half the CPU of 1.0.1, the editor about a sixth while sound plays.
+- **Spectrum displays:** sound that is only in the stereo sides is shown, where it was missing.
+- **Editor:** labels and values are easier to read in every theme; the right size on scaled displays on Windows and Linux.
+
+The full list is in `CHANGELOG.md`.
 
 ## Formats & requirements
 
 - **macOS 11.0 or later (Universal `arm64` + `x86_64`):** VST3, Audio Unit (AU), CLAP, LV2, and PACE Eden-signed AAX (Pro Tools). Developer ID signed and Apple notarized `.pkg` installer.
-- **Windows 10 or later (`x64`):** VST3, CLAP, and LV2 via the `OpenMultiband-1.0.1-windows-x64-setup.exe` installer (built by GitHub Actions; unsigned, SmartScreen may prompt).
-- **Linux (`x86_64`, glibc 2.35+):** VST3, CLAP, and LV2 via `OpenMultiband-1.0.1-linux-x86_64.tar.gz` (built by GitHub Actions).
+- **Windows 10 or later (`x64`):** VST3, CLAP, and LV2 via the `OpenMultiband-1.0.2-windows-x64-setup.exe` installer (built by GitHub Actions; unsigned, SmartScreen may prompt).
+- **Linux (`x86_64`, glibc 2.35+):** VST3, CLAP, and LV2 via `OpenMultiband-1.0.2-linux-x86_64.tar.gz` (built by GitHub Actions).
 
 ## Installation
 
-- **macOS:** Run `OpenMultiband-1.0.1-macos.pkg` and pick the formats you want; the User Manual PDF and licence texts install into `/Library/Application Support/OpenMultiband`.
-- **Windows:** Run `OpenMultiband-1.0.1-windows-x64-setup.exe` and choose VST3, CLAP and/or LV2.
-- **Linux:** Extract `OpenMultiband-1.0.1-linux-x86_64.tar.gz` (`usr/lib/vst3`, `usr/lib/clap`, `usr/lib/lv2`, `usr/share/doc/openmultiband`).
+- **macOS:** Run `OpenMultiband-1.0.2-macos.pkg` and pick the formats you want; the User Manual PDF and licence texts install into `/Library/Application Support/OpenMultiband`.
+- **Windows:** Run `OpenMultiband-1.0.2-windows-x64-setup.exe` and choose VST3, CLAP and/or LV2.
+- **Linux:** Extract `OpenMultiband-1.0.2-linux-x86_64.tar.gz` (`usr/lib/vst3`, `usr/lib/clap`, `usr/lib/lv2`, `usr/share/doc/openmultiband`).
 
 ## Verification passed
 
@@ -44,8 +45,8 @@ No parameters, defaults or saved-state formats changed: sessions made with 1.0.0
 
 ## Release files
 
-- `OpenMultiband-1.0.1-macos.pkg` (+ `.sha256`): signed, notarized universal macOS installer (VST3, AU, CLAP, LV2, AAX, manual & licences)
-- `OpenMultiband-1.0.1-windows-x64-setup.exe` (+ `.sha256`): Windows x64 installer (VST3, CLAP, LV2)
-- `OpenMultiband-1.0.1-linux-x86_64.tar.gz` (+ `.sha256`): Linux x86_64 archive (VST3, CLAP, LV2)
+- `OpenMultiband-1.0.2-macos.pkg` (+ `.sha256`): signed, notarized universal macOS installer (VST3, AU, CLAP, LV2, AAX, manual & licences)
+- `OpenMultiband-1.0.2-windows-x64-setup.exe` (+ `.sha256`): Windows x64 installer (VST3, CLAP, LV2)
+- `OpenMultiband-1.0.2-linux-x86_64.tar.gz` (+ `.sha256`): Linux x86_64 archive (VST3, CLAP, LV2)
 - `OpenMultiband-User-Manual.pdf`: full user manual and parameter reference
 - `opengrid-manifest.json`: OpenGrid Plugin Manager manifest (schema 2)
