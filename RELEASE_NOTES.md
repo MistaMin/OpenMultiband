@@ -13,7 +13,7 @@ No parameters, defaults or saved-state formats changed: sessions made with 1.0.1
 - **Auto Gain:** every export starts the same. A second CLAP export began with the gain learned in the first.
 - **Less work for the computer:** the audio needs about half the CPU of 1.0.1, the editor about a sixth while sound plays.
 - **Spectrum displays:** sound that is only in the stereo sides is shown, where it was missing.
-- **Editor:** it opens in its own colours on macOS, where it opened too dark; labels and values are easier to read in every theme; the right size on scaled displays on Windows and Linux.
+- **Editor:** it opens in its own colours on macOS, where it opened too dark; the LV2 shows its meters in REAPER, where they stood still; labels and values are easier to read in every theme; the right size on scaled displays on Windows and Linux.
 
 The full list is in `CHANGELOG.md`.
 

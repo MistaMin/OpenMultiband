@@ -27,7 +27,7 @@
   until something in it was drawn again.
 - Windows: the editor keeps its size when it moves to a display with another scale.
 - Linux: the editor opens at the right size on high-resolution screens, following the host's scale.
-- Linux LV2: the editor shows its meters in REAPER, which gives the engine handle only to an editor that requires it.
+- LV2: the editor shows its meters in REAPER, which gives the engine handle only to an editor that requires it.
 - Windows: a tooltip hides when the wheel or a key changes the value, and the next one shows the new value.
 - VST3: an offline render starts on the session's settings, where the first moments could run on the defaults, and no
   raw input gets into a render.
@@ -51,7 +51,7 @@
 - The spectrum displays show the louder of the two channels at each frequency. Sound that is only in the stereo sides was
   missing from them, and sound in one channel read 6 dB low. Mono and centred sound reads as before, wide stereo sound reads
   higher (about 4 dB when the channels have nothing in common). The sound of the plugin is unchanged.
-- Builds against OpenPluginSDK b42a9f0. Parameters and saved state are unchanged.
+- Builds against OpenPluginSDK 6322633. Parameters and saved state are unchanged.
 
 ## 1.0.1 (2026-11-29)
 
