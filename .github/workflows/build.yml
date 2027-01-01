@@ -50,7 +50,7 @@ jobs:
           $version = $version.Split('-')[0]
           powershell -NoProfile -ExecutionPolicy Bypass -File Dependencies\OpenPluginSDK\scripts\windows\build_plugin.ps1 `
             -ManifestPath w\openmultiband\Cargo.toml -Name OpenMultiband -Version $version -Manufacturer OpenGrid `
-            -BundleId com.opengrid.openmultiband -Editor -AllowLib UIAutomationCore.DLL -TtlBin lv2_ttl -Formats clap,vst3,lv2 `
+            -BundleId com.opengrid.openmultiband -Editor -Tail -AllowLib UIAutomationCore.DLL -TtlBin lv2_ttl -Formats clap,vst3,lv2 `
             -Vst3Sdk "$root\Dependencies\vst3sdk" -Out "$root\dist-windows" -WorkDir "$root\build-windows"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Installer
@@ -97,7 +97,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' w/openmultiband/Cargo.toml | head -1)
           version="${version%%-*}"  # bundle versions are numbers only
           Dependencies/OpenPluginSDK/scripts/build_plugin_linux.sh --manifest-path w/openmultiband/Cargo.toml \
-            --name OpenMultiband --version "$version" --ttl-bin lv2_ttl --formats clap,lv2,vst3 --editor \
+            --name OpenMultiband --version "$version" --ttl-bin lv2_ttl --formats clap,lv2,vst3 --editor --tail \
             --vst3-sdk "$GITHUB_WORKSPACE/Dependencies/vst3sdk" --strip \
             --out "$GITHUB_WORKSPACE/dist-linux" --work-dir "$GITHUB_WORKSPACE/build-linux"
       - name: Archive

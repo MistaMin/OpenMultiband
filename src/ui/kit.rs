@@ -409,6 +409,8 @@ pub fn paint_value(s: &mut Scene, t: &Theme, cell: &Cell, c: &Control, value: f3
     let n = info.to_normalized(value);
     let fade = if cell.dim { 0.4 } else { 1.0 };
     let ink = if cell.dim { t.dim } else { t.text };
+    // The fill and the label of a switch or key that is on: a faded one shows its value in grey.
+    let (on_fill, on_ink) = if cell.dim { (t.dim.with_alpha(0.25), t.dim) } else { (t.accent, t.on_accent) };
     match cell.kind {
         Kind::Knob(size) => {
             let (cx, cy, r) = knob_circle(cell, size);
@@ -462,19 +464,17 @@ pub fn paint_value(s: &mut Scene, t: &Theme, cell: &Cell, c: &Control, value: f3
             }
         }
         Kind::Pill => {
-            let on = value >= (info.min + info.max) * 0.5 && !cell.dim;
+            let on = value >= (info.min + info.max) * 0.5;
             let r = rect(cell.rect);
             let radius = h * 0.5;
-            if on {
-                s.fill_round(r, radius, t.accent, t.accent, true);
-                if lit {
-                    s.stroke_round(r, radius, t.on_accent.with_alpha(0.5), 1.5);
-                }
-            } else {
-                s.fill_round(r, radius, t.inset, t.inset, true);
+            let fill = if on { on_fill } else { t.inset };
+            s.fill_round(r, radius, fill, fill, true);
+            if !on || cell.dim {
                 s.stroke_round(r, radius, if lit || focused { t.accent } else { t.border }, if lit || focused { 1.5 } else { 1.0 });
+            } else if lit {
+                s.stroke_round(r, radius, t.on_accent.with_alpha(0.5), 1.5);
             }
-            let colour = if on { t.on_accent } else { ink };
+            let colour = if on { on_ink } else { ink };
             let label = text::ellipsize(&cell.label.to_uppercase(), 9.5, w - 10.0);
             s.text(r.center(), label, colour.with_alpha(if on { 1.0 } else { fade }), 9.5, true);
         }
@@ -489,12 +489,12 @@ pub fn paint_value(s: &mut Scene, t: &Theme, cell: &Cell, c: &Control, value: f3
             let chosen = segment_index(cell, value);
             for (i, label) in labels.iter().enumerate() {
                 let key = Rect::new(r.x + kw * i as f32 + 2.0, r.y + 2.0, kw - 4.0, r.h - 4.0);
-                let on = i == chosen && !cell.dim;
+                let on = i == chosen;
                 if on {
-                    s.fill_round(key, 4.0, t.accent, t.accent, true);
+                    s.fill_round(key, 4.0, on_fill, on_fill, true);
                 }
                 let label = text::ellipsize(label, 9.0, kw - 6.0);
-                s.text(key.center(), label, if on { t.on_accent } else { t.dim }, 9.0, true);
+                s.text(key.center(), label, if on { on_ink } else { t.dim }, 9.0, true);
             }
         }
         Kind::Dropdown => {

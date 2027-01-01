@@ -1060,7 +1060,7 @@ impl MultibandEditor {
             s.text(Point::new(MB_PLOT.0 + MB_PLOT.2 + 4.0, y), lbl, t.over, 8.0, false);
         }
 
-        // Static band tint regions, trim lines, and labels inside MB_PLOT (cached layer).
+        // Static band tint regions and trim lines inside MB_PLOT (cached layer).
         let n_bands = self.active_bands();
         let any_solo = (0..n_bands).any(|b| self.values[LAYOUT.bands[b].solo] >= 0.5);
         for b in 0..n_bands {
@@ -1091,14 +1091,6 @@ impl MultibandEditor {
             if trim_db.abs() > 0.1 && !byp {
                 let ty = (MB_PLOT.1 + MB_PLOT.3 * 0.5 - (trim_db / 24.0) * (MB_PLOT.3 * 0.35)).clamp(MB_PLOT.1 + 18.0, mb_bottom - 18.0);
                 s.line(Point::new(x0 + 2.0, ty), Point::new(x1 - 2.0, ty), bc, 1.8);
-            }
-            if w >= 36.0 {
-                let tag = format!("B{}", b + 1);
-                let tw = goodlookindri_shell::text::width(&tag, 8.0);
-                let rx = x0 + 5.0;
-                let ry = mb_bottom - 16.0;
-                s.fill_round(Rect::new(rx, ry, tw + 8.0, 12.0), 3.0, t.plot_bg.with_alpha(0.85), t.plot_bg.with_alpha(0.85), true);
-                s.text(Point::new(rx + 4.0, ry + 6.0), tag, t.band_tag(b), 8.0, false);
             }
         }
         // Draggable crossover vertical lines & frequency badges (cached; re-hashed when any xover moves).
@@ -1300,7 +1292,7 @@ impl MultibandEditor {
         let any_solo = (0..n_bands).any(|b| self.values[LAYOUT.bands[b].solo] >= 0.5);
         let mb_bottom = MB_PLOT.1 + MB_PLOT.3;
 
-        // 1. Live multiband spectrum & per-band dynamic gain bars inside MB_PLOT.
+        // 1. Live multiband spectrum, per-band dynamic gain bars and band tags inside MB_PLOT.
         {
             let pre_pts: Vec<Point> = (0..MB_SPEC_BINS)
                 .map(|k| Point::new(MB_PLOT.0 + MB_PLOT.2 * k as f32 / (MB_SPEC_BINS - 1) as f32, mb_y(self.mb_spec[0].db[k])))
@@ -1329,6 +1321,14 @@ impl MultibandEditor {
                     let col = if gd > 0.0 { t.ok } else { t.over };
                     s.fill_rect(Rect::new(x0 + 1.0, MB_PLOT.1 + 3.0, (w - 2.0).max(1.0), bh), col.with_alpha(0.32), col.with_alpha(0.32), true);
                     s.line(Point::new(x0 + 1.0, MB_PLOT.1 + 3.0 + bh), Point::new(x1 - 1.0, MB_PLOT.1 + 3.0 + bh), col, 1.4);
+                }
+                // After the traces and the gain bar, so neither covers the tag.
+                if w >= 36.0 {
+                    let tag = format!("B{}", b + 1);
+                    let tw = goodlookindri_shell::text::width(&tag, 8.0);
+                    let (rx, ry) = (x0 + 5.0, mb_bottom - 16.0);
+                    s.fill_round(Rect::new(rx, ry, tw + 8.0, 12.0), 3.0, t.plot_bg.with_alpha(0.85), t.plot_bg.with_alpha(0.85), true);
+                    s.text(Point::new(rx + 4.0, ry + 6.0), tag, t.text, 8.0, false);
                 }
             }
         }
@@ -2002,6 +2002,82 @@ mod tests {
         e.mouse_up(x, y);
         assert!(e.values[base + d::CEILING_ON] >= 0.5, "click did not switch Ceiling on");
         assert!(!dim(&e), "the Ceiling knob should undim right after the click");
+    }
+
+    /// A faded switch still shows which way it is set (Auto Release while Clean is on, the
+    /// Ceiling's Type while the Ceiling is off), in every theme.
+    #[test]
+    fn faded_switches_show_their_value() {
+        let auto_release = LAYOUT.limiter.base + dynamics::limiter::index::AUTO_RELEASE;
+        let ceiling_type = LAYOUT.bands[0].sections[3].base + dyn_decompress::index::CEILING_TYPE;
+        for theme in ThemeId::ALL {
+            for param in [auto_release, ceiling_type] {
+                let pictures = [0.0, 1.0].map(|value| {
+                    let mut e = MultibandEditor::new(EditorHost::detached());
+                    e.theme = theme;
+                    if param == auto_release {
+                        e.select_limiter();
+                    } else {
+                        e.select_sec(3);
+                    }
+                    let panels = page(e.active_sec_kind()).panels.len();
+                    let panel = (0..panels).find(|&p| {
+                        e.open_panel(Some(p));
+                        e.cells.iter().any(|c| c.param == param)
+                    });
+                    assert!(panel.is_some(), "no panel shows parameter {param}");
+                    e.param_changed(LAYOUT.limiter.base + dynamics::limiter::index::CLEAN, 1.0);
+                    e.param_changed(param, value);
+                    let cell = e.cells.iter().find(|c| c.param == param).expect("cell");
+                    assert!(cell.dim, "parameter {param} is not faded");
+                    let (x, y, w, h) = cell.rect;
+                    let f = e.render(1.0);
+                    (y as usize..(y + h) as usize)
+                        .flat_map(|row| f.pixels[row * f.width..][x as usize..(x + w) as usize].to_vec())
+                        .collect::<Vec<u32>>()
+                });
+                let changed = pictures[0].iter().zip(&pictures[1]).filter(|(a, b)| a != b).count();
+                assert!(changed * 2 > pictures[0].len(), "{theme:?}, parameter {param}: on and off look the same when faded");
+            }
+        }
+    }
+
+    /// The tags B1 to B4 keep a contrast of 4.5:1 in every theme while loud sound plays behind them.
+    #[test]
+    fn band_tags_read_over_a_loud_spectrum() {
+        let mut seed = 1u32;
+        let noise: Vec<f32> = (0..8192)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 8_388_608.0 - 1.0
+            })
+            .collect();
+        let lin = |v: u32| {
+            let v = (v & 255) as f32 / 255.0;
+            if v <= 0.039_28 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        for theme in ThemeId::ALL {
+            let shared = Arc::new(Shared::default());
+            let mut e = MultibandEditor::new(EditorHost::detached());
+            e.bind(Some(shared.clone() as EditorState));
+            e.theme = theme;
+            for block in noise.chunks(512) {
+                shared.push_taps([block, block], [block, block]);
+                e.tick(1.0 / 30.0);
+            }
+            let left: Vec<f32> = (0..4).map(|b| mb_freq_x(e.band_bounds(b).0) + 5.0).collect();
+            let f = e.render(2.0);
+            for (b, x) in left.into_iter().enumerate() {
+                let (x, y) = ((x * 2.0) as usize, ((MB_PLOT.1 + MB_PLOT.3 - 16.0) * 2.0) as usize);
+                let (mut dark, mut light) = (1.0f32, 0.0f32);
+                for p in (y + 4..y + 20).flat_map(|row| &f.pixels[row * f.width + x + 4..][..28]) {
+                    let l = 0.2126 * lin(p >> 16) + 0.7152 * lin(p >> 8) + 0.0722 * lin(*p);
+                    (dark, light) = (dark.min(l), light.max(l));
+                }
+                let contrast = (light + 0.05) / (dark + 0.05);
+                assert!(contrast > 4.5, "{theme:?}, B{}: {contrast}:1", b + 1);
+            }
+        }
     }
 
     #[test]

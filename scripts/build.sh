@@ -30,6 +30,6 @@ VERSION="${VERSION%%-*}"
 
 "$SDK/scripts/build_plugin.sh" --manifest-path "$ROOT/Cargo.toml" --name OpenMultiband --version "$VERSION" \
   --bundle-id com.opengrid.openmultiband --manufacturer OpenGrid --au-subtype OMbd --au-manufacturer Ogrd \
-  --ttl-bin lv2_ttl --editor --aax-pages --formats "$FORMATS" --archs universal \
+  --ttl-bin lv2_ttl --editor --tail --aax-pages --formats "$FORMATS" --archs universal \
   --vst3-sdk "$VST3_SDK" --au-sdk "$AU_SDK" ${AAX_SDK:+--aax-sdk "$AAX_SDK"} \
   --out "$ROOT/dist" --work-dir "$ROOT/build"

@@ -39,3 +39,12 @@ fn reported_tail_covers_the_worst_crossover_ring() {
         }
     }
 }
+
+/// VST3 and the Audio Unit report the tail only when they are built for it; without it a render loses its last moments.
+#[test]
+fn every_build_passes_the_tail_on() {
+    assert!(include_str!("../scripts/build.sh").contains(" --tail "), "macOS");
+    let workflow = include_str!("../.github/workflows/build.yml");
+    assert!(workflow.contains(" -Tail "), "Windows");
+    assert!(workflow.contains(" --tail "), "Linux");
+}
