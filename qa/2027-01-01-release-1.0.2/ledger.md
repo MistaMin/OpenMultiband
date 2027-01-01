@@ -1,8 +1,8 @@
 # OpenMultiband 1.0.2 release QA (2027-01-01)
 
-Source: c17a9cb (version 1.0.2, OpenPluginSDK b42a9f0), branch `release-1.0.2`; later commits change text only. Built on the
+Source: 1576395 (version 1.0.2, OpenPluginSDK 6322633), branch `release-1.0.2`; later commits change text only. Built on the
 owner's Mac (Apple silicon, macOS 15): universal x86_64 + arm64, minimum 11.0, all five formats, signed ad hoc. Windows x64
-and Linux x86_64: GitHub Actions run 53125456805 on the same commit.
+and Linux x86_64: GitHub Actions run 53128797415 on the same commit.
 
 Signing, notarization, the installers and the checks of the signed bundles follow when the owner releases it.
 
@@ -12,14 +12,15 @@ Signing, notarization, the installers and the checks of the signed bundles follo
   one that fits the track (OpenPluginSDK). Every layout id keeps its meaning.
 - The fixes merged since 1.0.1 (`CHANGELOG.md`): external key in step, no mute while band count, slope or Zero Latency
   changes, Key Boost, spectrum displays.
-- OpenPluginSDK 247999b -> 5fd88a8 -> b42a9f0.
+- OpenPluginSDK 247999b -> 5fd88a8 -> 6322633.
+- The LV2's editor requires the engine, because REAPER gives it to no other; its meters and displays move (OpenPluginSDK).
 - No parameter, id or state format changed.
 
 ## Checks
 
 | Check | Result |
 |---|---|
-| Test list on c17a9cb: lint, clippy, tests, soak over 200 seeds, strict fuzz, bench | PASS, 6 of 6 |
+| Test list on 1576395: lint, clippy, tests, soak over 200 seeds, strict fuzz, bench | PASS, 6 of 6 |
 | `cargo test --release --workspace` on macOS (Apple silicon), Windows x64, Linux x86_64 | 167 passed, 0 failed, 7 ignored on each |
 | Build: five formats, both slices, minos 11.0, version 1.0.2, signatures whole | PASS |
 | auval | PASS, 615 checks; 7 warnings of the two known kinds (Tail Time; a default of -0.000000) |
@@ -30,7 +31,8 @@ Signing, notarization, the installers and the checks of the signed bundles follo
 
 ## In REAPER, beside 1.0.1
 
-REAPER 7.80, hidden, no audio device, 48 kHz. 1.0.1 came from its installer. Which file was loaded was read from the process.
+REAPER 7.80, hidden, 48 kHz, no audio device (for the last two rows a silent virtual one). 1.0.1 came from
+its installer. Which file was loaded was read from the process.
 
 | Check | VST3 | CLAP | AU | LV2 |
 |---|---|---|---|---|
@@ -43,6 +45,8 @@ REAPER 7.80, hidden, no audio device, 48 kHz. 1.0.1 came from its installer. Whi
 | The same sessions, opened and rendered: how far off in time, 1.0.1 -> 1.0.2 | up to 1481 samples -> 0 | up to 989 samples -> 0 | up to 989 samples -> 0 | 0 -> 0 |
 | The same sessions, Auto Gain off and the start past: difference from 1.0.1 | -221, -222, -221, -215 dB | -221, -222, -225, -219 dB (external keys set to Internal) | -221, -222, -221, -219 dB | -221, -222, -221, -219 dB |
 | The editor's first pictures (from 0.1 to 1.9 s after it opens) beside a later one: pixels in another colour, 1.0.1 -> 1.0.2 | 94 % -> 0 % | 94 % -> 0 % | 94 % -> 0 % | 94 %, and it stays -> 0 % |
+| Noise plays while the editor is open: how much of its picture moves, 1.0.1 -> 1.0.2 | 17 % -> 17 % | 17 % -> 17 % | 17 % -> 17 % | 0 % -> 17 % |
+| While it plays: the window closed and opened five times, the plug-in switched offline and back, and removed, with its window open | PASS | PASS | PASS | PASS |
 
 In time means one sample, which the crossover adds in every build. Times below 1 ms show two decimals now, so 13 defaults
 read differently (`0.00 ms` for `0.0 ms`); the values are the same.
@@ -60,9 +64,6 @@ In 1.0.1 the same external key test failed for the sections after the first: -47
 
 ## Known
 
-- The LV2's editor shows no meters in REAPER on macOS, as in 1.0.1: REAPER gives the engine only to an editor that requires it.
-  While noise plays, 0 % of its picture reacts, 17 % in the VST3 and the CLAP. OpenPluginSDK has a cure (pull request 157). The
-  LV2 of Windows is described the same way; not tried.
 - With no audio device open, REAPER passes a changed Zero Latency or Look-Ahead to the VST3, the CLAP and the AU only in the
   next render. That render is shifted by the difference, the one after it is in time; the LV2 is in time in both. With an
   audio device open, the delay shown changes at once and every render is in time (VST3, CLAP, AU).
