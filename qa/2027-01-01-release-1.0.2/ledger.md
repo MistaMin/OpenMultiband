@@ -1,37 +1,70 @@
 # OpenMultiband 1.0.2 release QA (2027-01-01)
 
-Source: 1576395 (version 1.0.2, OpenPluginSDK 6322633), branch `release-1.0.2`; later commits change text only. Built on the
+Source: 900cd06 (version 1.0.2, OpenPluginSDK 6322633), branch `release-1.0.2`; later commits change text only. Built on the
 owner's Mac (Apple silicon, macOS 15): universal x86_64 + arm64, minimum 11.0, all five formats, signed ad hoc. Windows x64
-and Linux x86_64: GitHub Actions run 53128797415 on the same commit.
+and Linux x86_64: GitHub Actions run 53164572346 on the same commit.
+
+The REAPER part and the rows that name 1576395 come from that commit, before the repairs below. They have to be run again
+with a build of 900cd06 or later.
 
 Signing, notarization, the installers and the checks of the signed bundles follow when the owner releases it.
 
 ## What changed since 1.0.1
 
 - The CLAP starts with the layout that has the sidechain, and lists it before plain stereo, because REAPER selects the first
-  one that fits the track (OpenPluginSDK). Every layout id keeps its meaning.
+  one that fits the track (OpenPluginSDK). REAPER 7.79 always selects number 0, so number 0 has the sidechain as well. The
+  numbers 1 and 2 keep their meaning; plain stereo was 0 in 1.0.1 and is 3 now.
 - The fixes merged since 1.0.1 (`CHANGELOG.md`): external key in step, no mute while band count, slope or Zero Latency
   changes, Key Boost, spectrum displays.
 - OpenPluginSDK 247999b -> 5fd88a8 -> 6322633.
 - The LV2's editor requires the engine, because REAPER gives it to no other; its meters and displays move (OpenPluginSDK).
-- No parameter, id or state format changed.
+- No parameter, parameter id, format id or state format changed.
+
+## Repairs after the first QA
+
+A second round of tests on the finished plug-in (7351b49, the same code as 1576395) found these. 1.0.1 has every one of them
+too. The first test in each row fails on the old code; the others guard the repair.
+
+| What was wrong | Before -> now | Commit | Test |
+|---|---|---|---|
+| Auto Gain on: too loud after Solo, after a pause or after all bands were muted | all bands muted for 5 s: 7 dB, for 20 s: 21 dB; Solo: up to 6 dB -> at most 0.6 dB | a7c33dd | `holds_while_a_side_is_silent`, `solo_mute_and_pauses_do_not_turn_auto_gain_up`, `auto_gain_works_on_while_solo_hides_no_band` |
+| Key Boost jumps from 10 kHz to 100 Hz with 6 dB: the section reacts to a level that is not there | Compressor 18 -> 1.9 dB, Gate 30 -> 8.3 dB (a 1 kHz tone) | a7c33dd | `a_frequency_jump_shows_no_level_that_is_not_there`, `endless_jumps_stay_bounded_and_settle`, `fixed_settings_match_the_biquad` |
+| Zero Latency, band count or slope switched: every section starts again at rest | the 30 cases of the test: 2 to 39 dB off -> at most 1.0 dB; in 1.0.1 a Compressor was up to 10.3 dB too loud | a7c33dd | `a_switch_keeps_the_gain_of_every_section`, `zero_latency_write_during_a_band_grow_reports_inside_the_window` |
+| The CLAP has no sidechain in REAPER 7.79 | number 0 is plain stereo -> has the sidechain | a7c33dd | `layout_numbers_stay` |
+| The labels B1 to B6 can't be read while sound plays | contrast 1.6:1 in Light -> above 4.5:1 in all seven themes | 900cd06 | `band_tags_read_over_a_loud_spectrum` |
+| A faded switch looks off when it is on | -> shows its value in grey | 900cd06 | `faded_switches_show_their_value` |
+| VST3 and Audio Unit report no tail; the sound rings on for 16 ms, at low crossovers 490 ms | 0 and none -> 600 ms | 900cd06 | `every_build_passes_the_tail_on` |
+
+Left as it is:
+
+- With only some bands muted, Auto Gain matches what is left, because a muted band can be part of a session's sound. When
+  three of four bands come back after 20 s, the sound is up to 6 dB too loud for a moment (one band: up to 1.7 dB), as
+  before.
+- With fewer bands, the band that takes over the range of removed bands starts from its own gain. Behind a Compressor with an
+  attack of 100 ms the sound is up to 6.6 dB too loud for a moment (at the default attack not at all; in 1.0.1 8.8 dB).
 
 ## Checks
 
 | Check | Result |
 |---|---|
-| Test list on 1576395: lint, clippy, tests, soak over 200 seeds, strict fuzz, bench | PASS, 6 of 6 |
-| `cargo test --release --workspace` on macOS (Apple silicon), Windows x64, Linux x86_64 | 167 passed, 0 failed, 7 ignored on each |
+| Test list on 900cd06: lint, clippy, tests, soak over 24 seeds, strict fuzz, bench | PASS, 6 of 6 |
+| Soak over 200 seeds on 900cd06 | PASS |
+| `cargo test --release --workspace` on macOS (Apple silicon), Windows x64, Linux x86_64 | 175 passed, 0 failed, 7 ignored on each |
+| 400 settings at random, 7351b49 against 900cd06, without Auto Gain, Key Boost and switches while playing (44.1, 48, 96 kHz, with and without a sidechain) | the same bit for bit, 400 of 400 |
+| Key Boost in 240 fixed settings, the old filter against the new one, sample by sample | less than -140 dBFS apart |
+| The latest latency change after a Zero Latency write (a host may expect it within 50 ms), 22.05 to 192 kHz, blocks of 16 to 2048 | 42.7 ms |
 | Build: five formats, both slices, minos 11.0, version 1.0.2, signatures whole | PASS |
-| auval | PASS, 615 checks; 7 warnings of the two known kinds (Tail Time; a default of -0.000000) |
-| pluginval strictness 10 without its window tests: VST3, AU, LV2 | PASS; the AU warns "Disabling non-main buses failed", as 1.0.1 does |
+| Tail the finished bundles report: VST3, Audio Unit, CLAP | 600 ms each (7351b49: 0, none, 600 ms) |
+| Layouts of the finished CLAP, by number: channels of the sidechain | 0: 2, 1: 2, 2: 1, 3: none; it starts with 0 |
+| auval | 1576395: PASS, 615 checks; 7 warnings of the two known kinds (Tail Time; a default of -0.000000) |
+| pluginval strictness 10 without its window tests | 900cd06: PASS for VST3 and LV2. 1576395: PASS for the AU, which warns "Disabling non-main buses failed", as 1.0.1 does |
 | clap-validator | 34 passed, 0 failed, 10 skipped |
 | AAX Validator | 6 of 6; known warning (gaps between registered fields) |
-| Pictures in the manual beside today's editor, 2x | 8 of 8 alike; at most 0.08 % of the pixels differ |
+| Pictures in the manual | 8 of 8 made again from today's editor |
 
 ## In REAPER, beside 1.0.1
 
-REAPER 7.80, hidden, 48 kHz, no audio device (for the last two rows a silent virtual one). 1.0.1 came from
+1576395 in REAPER 7.80, hidden, 48 kHz, no audio device (for the last two rows a silent virtual one). 1.0.1 came from
 its installer. Which file was loaded was read from the process.
 
 | Check | VST3 | CLAP | AU | LV2 |
@@ -61,6 +94,12 @@ In 1.0.1 the same external key test failed for the sections after the first: -47
 - **External key with nothing connected.** In REAPER, such a section of the 1.0.1 CLAP used its own input. It hears silence
   now, as in the VST3 of both versions. Set to Internal, such keys sound as in 1.0.1 (each section alone and all four
   together, -211 dB or better).
+- **Auto Gain with Solo, pauses and all bands muted.** The gain holds while nothing is heard and while Solo hides a band. A
+  soloed band is therefore quieter than in 1.0.1: by 2.5 to 6 dB in noise, after 5 to 20 s of Solo. In a session opened with
+  a band soloed, and in a render of it, the gain is 0 dB until Solo is let go.
+- **Key Boost while it moves.** A section can react differently while Key Boost, Boost Freq or Boost Q move.
+- **The moment after a switch** of Zero Latency, band count or slope: the sections keep their gain.
+- **The end of a render.** The VST3 and the Audio Unit report 600 ms of tail, so a host can render that much longer.
 
 ## Known
 
@@ -72,4 +111,5 @@ In 1.0.1 the same external key test failed for the sections after the first: -47
 
 - The sweep over every parameter (heard and shown), save and reopen, editor open and close in REAPER; OpenGrid9: a QA run of
   its own on this branch.
+- On 900cd06: REAPER, auval, and pluginval for the Audio Unit, which need the plug-in installed.
 - Pro Tools (1.0.0 Beta was checked there), Logic Pro (not installed), any host on Windows and Linux.

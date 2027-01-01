@@ -9,13 +9,14 @@
   (4 to 8 ms at the defaults, nothing with Zero Latency on). The internal key is unchanged.
 - Changing the band count, the crossover slope or Zero Latency during playback no longer mutes the output for a moment: the
   old and the new setting cross-fade, and where the plugin's latency changes, the sound dips for 10 ms.
+- After such a change every section carries on with the gain it had, where it started again at rest: behind a Compressor at
+  work the sound was up to 10 dB too loud until the attack had passed, and a Gate with a slow attack closed for a moment.
 - VST3, CLAP and Audio Unit: a render that starts the moment a session opens (a render queue, the command line) is in time
   with any setting of Zero Latency and Look-Ahead. It was shifted by the difference from the defaults (10 ms with Zero
   Latency on, in the VST3 more), and in the Audio Unit it could jump into place in the middle.
-- Key Boost: a large, sudden jump down in frequency (such as 10 kHz to 100 Hz with 6 dB of boost) no longer
-  makes a section react to a level that is not there, and fast jumping no longer stops the section until it is
-  reset. Fixed settings sound exactly the same. Fast sweeps down across most of the range can sound different
-  too, as can smaller jumps down at very high boost and large jumps down with a cut.
+- Key Boost: a sudden jump in frequency (such as 10 kHz to 100 Hz with 6 dB of boost) no longer makes a section react to
+  a level that is not there, and fast jumping no longer stops the section until it is reset. Fixed settings sound the
+  same. While Key Boost, Boost Freq or Boost Q move, a section can react differently from 1.0.1.
 - Audio Unit, AAX and LV2: the first moment of playback or a render runs on the session's settings, where it could run on
   the defaults.
 - Audio Unit: a change made before the host starts the audio is kept in the saved session.
@@ -38,10 +39,16 @@
   and Escape no longer opens a second menu.
 - Windows and Linux: a control's hover highlight clears when the pointer leaves the editor.
 - Times below 1 ms show two decimals.
-- The labels of bands 1 and 2 on the spectrum are easier to read in the Light, Paper and Rose themes, and a curve no longer
+- The labels of the bands on the spectrum are easy to read in every theme, also while sound plays, and a curve no longer
   covers the threshold label.
+- A faded switch shows which way it is set, such as the limiter's Auto Release while Clean is on. It always looked off.
+- VST3 and Audio Unit: the plugin tells the host that it rings on for a moment after the sound has ended. A render could
+  lose that moment: the last 16 ms, up to 0.5 s with a crossover at a very low frequency.
 - With Auto Gain on, playback keeps the gain it has learned from one start to the next, where every press of play
   started measuring again. Every export still starts the same, whatever was played before it.
+- With Auto Gain on, the sound no longer comes back too loud after Solo (up to 6 dB), after a pause, or after all bands
+  were muted (up to 7 dB after 5 s, 21 dB after 20 s). While a band is soloed the gain holds, so that band is heard at its
+  own level, where it was raised towards the level of the whole mix.
 - The audio processing needs about 1.9 times less CPU than 1.0.1, on average over the settings measured on an Apple M1.
   The sound, the meters and the latency do not change with it.
 - The editor needs about 6 times less CPU than 1.0.1 while sound plays. With no sound playing, it needs about 75 times

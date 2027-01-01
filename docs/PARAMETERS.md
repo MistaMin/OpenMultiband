@@ -31,11 +31,11 @@ Generated from the plugin (`cargo test --release --lib dump_manual_params -- --i
 | Limiter On | Off, On | On |
 | Limiter Threshold | -24.0 dB to 0.0 dB | 0.0 dB |
 | Limiter Ceiling | -24.0 dB to 0.0 dB | -1.0 dB |
-| Limiter Attack | 0.0 ms to 10.0 ms | 0.0 ms |
+| Limiter Attack | 0.00 ms to 10.0 ms | 0.00 ms |
 | Limiter Release | 1.0 ms to 2000.0 ms | 100.0 ms |
 | Limiter Stereo Link | 0% to 100% | 100% |
 | Limiter Clean | Off, On | On |
-| Limiter Bass Hold | 0.0 ms to 20.0 ms | 14.0 ms |
+| Limiter Bass Hold | 0.00 ms to 20.0 ms | 14.0 ms |
 | Limiter Auto Attack | Off, On | Off |
 | Limiter Auto Release | Off, On | Off |
 
@@ -59,12 +59,12 @@ Generated from the plugin (`cargo test --release --lib dump_manual_params -- --i
 | B1 Gate Range | 0.0 dB to 90.0 dB | 40.0 dB |
 | B1 Gate Knee | 0.0 dB to 24.0 dB | 6.0 dB |
 | B1 Gate Hysteresis | 0.0 dB to 12.0 dB | 3.0 dB |
-| B1 Gate Attack | 0.0 ms to 100.0 ms | 0.5 ms |
-| B1 Gate Hold | 0.0 ms to 500.0 ms | 20.0 ms |
+| B1 Gate Attack | 0.01 ms to 100.0 ms | 0.50 ms |
+| B1 Gate Hold | 0.00 ms to 500.0 ms | 20.0 ms |
 | B1 Gate Release | 5.0 ms to 5000.0 ms | 150.0 ms |
 | B1 Gate Detector | Peak, RMS | Peak |
 | B1 Gate RMS Window | 1.0 ms to 300.0 ms | 10.0 ms |
-| B1 Gate Look-Ahead | 0.0 ms to 10.0 ms | 2.0 ms |
+| B1 Gate Look-Ahead | 0.00 ms to 10.0 ms | 2.0 ms |
 | B1 Gate Stereo Link | 0% to 100% | 100% |
 | B1 Gate Key Source | Internal, External | Internal |
 | B1 Gate Key High-Pass | 10.0 Hz to 2.00 kHz | 10.0 Hz |
@@ -83,11 +83,11 @@ Generated from the plugin (`cargo test --release --lib dump_manual_params -- --i
 | B1 Comp Threshold | -60.0 dB to 0.0 dB | -18.0 dB |
 | B1 Comp Ratio | 1.0:1 to 30.0:1 | 4.0:1 |
 | B1 Comp Knee | 0.0 dB to 24.0 dB | 6.0 dB |
-| B1 Comp Attack | 0.0 ms to 300.0 ms | 10.0 ms |
+| B1 Comp Attack | 0.01 ms to 300.0 ms | 10.0 ms |
 | B1 Comp Release | 5.0 ms to 5000.0 ms | 120.0 ms |
 | B1 Comp Detector | Peak, RMS | Peak |
 | B1 Comp RMS Window | 1.0 ms to 300.0 ms | 10.0 ms |
-| B1 Comp Look-Ahead | 0.0 ms to 10.0 ms | 2.0 ms |
+| B1 Comp Look-Ahead | 0.00 ms to 10.0 ms | 2.0 ms |
 | B1 Comp Stereo Link | 0% to 100% | 100% |
 | B1 Comp Key Source | Internal, External | Internal |
 | B1 Comp Key High-Pass | 10.0 Hz to 2.00 kHz | 10.0 Hz |
@@ -110,12 +110,12 @@ Generated from the plugin (`cargo test --release --lib dump_manual_params -- --i
 | B1 DeExp Range | 0.0 dB to 36.0 dB | 12.0 dB |
 | B1 DeExp Knee | 0.0 dB to 24.0 dB | 6.0 dB |
 | B1 DeExp Floor | -inf dB to -20.0 dB | -72.0 dB |
-| B1 DeExp Attack | 0.0 ms to 100.0 ms | 0.5 ms |
-| B1 DeExp Hold | 0.0 ms to 500.0 ms | 20.0 ms |
+| B1 DeExp Attack | 0.01 ms to 100.0 ms | 0.50 ms |
+| B1 DeExp Hold | 0.00 ms to 500.0 ms | 20.0 ms |
 | B1 DeExp Release | 1.0 ms to 5000.0 ms | 150.0 ms |
 | B1 DeExp Detector | Peak, RMS | RMS |
 | B1 DeExp RMS Window | 1.0 ms to 500.0 ms | 10.0 ms |
-| B1 DeExp Look-Ahead | 0.0 ms to 10.0 ms | 2.0 ms |
+| B1 DeExp Look-Ahead | 0.00 ms to 10.0 ms | 2.0 ms |
 | B1 DeExp Stereo Link | 0% to 100% | 100% |
 | B1 DeExp Key Source | Internal, External | Internal |
 | B1 DeExp Key High-Pass | 10.0 Hz to 2.00 kHz | 10.0 Hz |
@@ -136,12 +136,12 @@ Generated from the plugin (`cargo test --release --lib dump_manual_params -- --i
 | B1 DeComp Ratio | 1.0:1 to 4.0:1 | 2.0:1 |
 | B1 DeComp Range | 0.0 dB to 24.0 dB | 6.0 dB |
 | B1 DeComp Knee | 0.0 dB to 24.0 dB | 6.0 dB |
-| B1 DeComp Attack | 0.0 ms to 100.0 ms | 1.0 ms |
+| B1 DeComp Attack | 0.01 ms to 100.0 ms | 1.0 ms |
 | B1 DeComp Release | 1.0 ms to 2000.0 ms | 80.0 ms |
 | B1 DeComp Detector | Peak, RMS, Transient | Peak |
 | B1 DeComp RMS Window | 1.0 ms to 500.0 ms | 30.0 ms |
 | B1 DeComp Transient Crest | 0.0 dB to 24.0 dB | 6.0 dB |
-| B1 DeComp Look-Ahead | 0.0 ms to 10.0 ms | 2.0 ms |
+| B1 DeComp Look-Ahead | 0.00 ms to 10.0 ms | 2.0 ms |
 | B1 DeComp Stereo Link | 0% to 100% | 100% |
 | B1 DeComp Key Source | Internal, External | Internal |
 | B1 DeComp Key High-Pass | 10.0 Hz to 2.00 kHz | 10.0 Hz |
