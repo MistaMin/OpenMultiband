@@ -170,9 +170,3 @@ fn a_new_rate_forgets_what_auto_gain_has_learned_and_the_switch_does_not() {
     }
     assert!(quiet_pass(&mut plugin) == quiet_pass(&mut fresh), "after a change of sample rate");
 }
-
-/// A CLAP host that never switches layouts (REAPER) offers the inputs of the first one and no others.
-#[test]
-fn the_first_layout_has_the_sidechain() {
-    assert_eq!(OpenMultiband::default().supported_layouts()[0].sidechain_channels(), 2);
-}

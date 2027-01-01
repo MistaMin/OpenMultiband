@@ -7,7 +7,7 @@ No parameters, defaults or saved-state formats changed: sessions made with 1.0.1
 
 - **CLAP with a sidechain:** the external key has its input from the start, also in hosts that never ask a plugin for another input layout (REAPER). A CLAP session with a key set to External used the section's own input until now. It listens to the sidechain now, and hears silence while nothing is connected, as the VST3 does: set such a key to Internal to keep the old sound.
 - **External key in step:** every section of a band reacts to the key at the right moment. A section after others reacted 4 to 8 ms early at the defaults. Sessions that use an external key with look-ahead on can sound different for that reason; the internal key is unchanged.
-- **Renders in time:** a render that starts the moment a session opens (a render queue, the command line) is in time in the CLAP and the VST3 with any setting of Zero Latency and Look-Ahead, and starts on the session's own settings.
+- **Renders in time:** a render that starts the moment a session opens (a render queue, the command line) is in time in the VST3, the CLAP and the Audio Unit with any setting of Zero Latency and Look-Ahead, and starts on the session's own settings. With Auto Gain on, the first seconds of a render can sound slightly different from 1.0.1 for that reason.
 - **Changes while playing:** changing the band count, the crossover slope or Zero Latency no longer mutes the output for a moment.
 - **Key Boost:** a large, sudden jump down in frequency no longer makes a section react to a level that is not there, or stop until a reset.
 - **Auto Gain:** every export starts the same. A second CLAP export began with the gain learned in the first.
@@ -31,16 +31,17 @@ The full list is in `CHANGELOG.md`.
 
 ## Verification passed
 
-- **Automated tests:** the Rust workspace tests (DSP, layout, readability, text entry, Band Link and a new test for each fix) pass with 0 clippy warnings on macOS, Windows x64 and Linux x86_64; the SDK conformance, soak and fuzz runs pass.
-- **Format validators (macOS, final signed bundles):** `auval` (`aufx OMbd Ogrd`), `clap-validator`, `pluginval` (strictness 10, VST3 & AU) and `AAX Validator`.
-- **Hosts tested (macOS):** REAPER (VST3, CLAP, Audio Unit: audio sweep, state round-trip, deterministic render, editor lifecycle) on the fixed plugin code.
+- **Automated tests:** the Rust workspace tests (DSP, layout, readability, text entry, Band Link and a new test for each fix) pass on macOS, Windows x64 and Linux x86_64, with 0 clippy warnings; the SDK conformance, soak (200 seeds) and fuzz runs pass, and the bench holds its baseline.
+- **Format validators (macOS):** `auval` (`aufx OMbd Ogrd`), `clap-validator`, `pluginval` (strictness 10, VST3, AU & LV2) and `AAX Validator`.
+- **Hosts tested (macOS):** REAPER, beside 1.0.1, in VST3, CLAP, Audio Unit and LV2: the same parameters; the sidechain input; every section reacts to an external key as it does to the same sound on its own input; renders from the command line and from the render queue are in time; sessions saved by 1.0.1 open with every value and, once the start is past and with Auto Gain off, sound the same.
 
 ## Known limits
 
 - **Windows & Linux host testing:** Windows and Linux binaries are built by GitHub Actions and verified by the automated Rust test suite only, not yet in a Windows or Linux DAW.
 - **Windows code signing:** The Windows installer is not code-signed, so SmartScreen may ask before running.
 - **No standalone app:** plugin formats only.
-- **Hosts not retested for 1.0.1:** Pro Tools and OpenGrid9 were tested with 1.0.0 Beta, not again with 1.0.1.
+- **REAPER with no audio device open:** the VST3, the CLAP and the Audio Unit learn of a changed Zero Latency or Look-Ahead only during the next render. That one render is shifted by the difference (10 ms for Zero Latency at the defaults); the next is in time. With an audio device open, every render is in time.
+- **Hosts not retested for 1.0.2:** Pro Tools and OpenGrid9 were tested with 1.0.0 Beta, not again with 1.0.2.
 - **Untested macOS hosts:** Logic Pro and Studio One were not tested.
 
 ## Release files

@@ -10,7 +10,7 @@ on:
 
 env:
   # The revisions this build is made and tested with (as in scripts/build.sh).
-  OPENPLUGIN_SDK_REF: f97d37a3bde3b89961945b64b748cb82f272964b
+  OPENPLUGIN_SDK_REF: 729bc5f00071227e18649ea49539dbaec6dce1f0
   VST3_SDK_REF: v3.8.1_build_84
   CARGO_TERM_COLOR: always
 

@@ -10,8 +10,9 @@
   (4 to 8 ms at the defaults, nothing with Zero Latency on). The internal key is unchanged.
 - Changing the band count, the crossover slope or Zero Latency during playback no longer mutes the output for a moment: the
   old and the new setting cross-fade, and where the plugin's latency changes, the sound dips for 10 ms.
-- CLAP: a render that starts the moment a session opens (a render queue, the command line) is in time with any setting of
-  Zero Latency and Look-Ahead. It was shifted by the difference from the defaults (10 ms with Zero Latency on).
+- VST3, CLAP and Audio Unit: a render that starts the moment a session opens (a render queue, the command line) is in time
+  with any setting of Zero Latency and Look-Ahead. It was shifted by the difference from the defaults (10 ms with Zero
+  Latency on, in the VST3 more), and in the Audio Unit it could jump into place in the middle.
 - Key Boost: a large, sudden jump down in frequency (such as 10 kHz to 100 Hz with 6 dB of boost) no longer
   makes a section react to a level that is not there, and fast jumping no longer stops the section until it is
   reset. Fixed settings sound exactly the same. Fast sweeps down across most of the range can sound different
@@ -49,7 +50,7 @@
 - The spectrum displays show the louder of the two channels at each frequency. Sound that is only in the stereo sides was
   missing from them, and sound in one channel read 6 dB low. Mono and centred sound reads as before, wide stereo sound reads
   higher (about 4 dB when the channels have nothing in common). The sound of the plugin is unchanged.
-- Builds against OpenPluginSDK f97d37a. Parameters and saved state are unchanged.
+- Builds against OpenPluginSDK 729bc5f. Parameters and saved state are unchanged.
 
 ## 1.0.1 (2026-11-29)
 

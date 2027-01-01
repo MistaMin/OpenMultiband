@@ -63,7 +63,7 @@ Click **LINK** in the band bar to edit matching parameters across all active ban
 | Control | What it does |
 |---|---|
 | Input Gain, Output Gain | Level into the crossover and out of the Master Limiter, -24 to 24 dB |
-| Bands | Active crossover band count, 1 to 6 (default 4). Switching dips output smoothly for 5 ms |
+| Bands | Active crossover band count, 1 to 6 (default 4). Switching cross-fades from the old bands to the new ones; where the latency changes, the sound dips for 10 ms instead |
 | Crossover Slope | Minimum-phase Linkwitz-Riley slope: 12 dB, 24 dB (default), or 48 dB per octave |
 | Crossover 1 to 5 | Split frequencies from 20.0 Hz to 20.0 kHz (defaults: 120 Hz, 750 Hz, 3.00 kHz, 8.00 kHz, 14.0 kHz) |
 | Zero Latency | Drops every section's look-ahead so the plugin reports 0 samples latency. Sections react from the first sample of a peak instead of looking ahead |
@@ -136,7 +136,7 @@ waveform modulation and adapts release from programme crest factor. With **Clean
 - **Windows 10 or later (x64):** VST3, CLAP and LV2.
 - **Linux (x86_64):** VST3, CLAP and LV2.
 - No standalone application is included in this release.
-- macOS builds were verified in REAPER (VST3, CLAP, Audio Unit), OpenGrid9 (VST3, Audio Unit, LV2), and Pro Tools Studio 2025.10 (AAX), plus `auval`, `clap-validator`, `pluginval` (strictness 10), and `AAX Validator`. Logic Pro and Studio One have not been tested. Windows and Linux binaries are built by GitHub Actions and pass the automated tests only (not yet verified in a Windows or Linux DAW).
+- macOS builds were verified in REAPER (VST3, CLAP, Audio Unit, LV2), OpenGrid9 (VST3, Audio Unit, LV2), and Pro Tools Studio 2025.10 (AAX), plus `auval`, `clap-validator`, `pluginval` (strictness 10), and `AAX Validator`. Logic Pro and Studio One have not been tested. Windows and Linux binaries are built by GitHub Actions and pass the automated tests only (not yet verified in a Windows or Linux DAW).
 
 ## Licence
 
