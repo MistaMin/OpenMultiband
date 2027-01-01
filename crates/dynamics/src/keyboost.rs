@@ -46,6 +46,7 @@ impl KeyBoost {
         self.max_x = [0.0; 2];
     }
 
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // "not <=" is true for a NaN, ">" would not be
     #[inline]
     pub fn run(&mut self, c: usize, x: f64) -> f64 {
         if !self.on {
