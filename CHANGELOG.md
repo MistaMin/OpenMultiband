@@ -1,17 +1,36 @@
 # Changelog
 
-## Unreleased
+## 1.0.2 (unreleased)
 
-- Key Boost: a large, sudden jump down in frequency (such as 10 kHz to 100 Hz with 6 dB of boost) no longer
-  makes a section react to a level that is not there, and fast jumping no longer stops the section until it is
-  reset. Fixed settings sound exactly the same. Fast sweeps down across most of the range can sound different
-  too, as can smaller jumps down at very high boost and large jumps down with a cut.
-- Builds against OpenPluginSDK 5fd88a8. The sound, the parameters and saved sessions are unchanged, except as listed below.
+- CLAP: the sidechain input for the external key is there from the start, also in REAPER, which had none. Until now a
+  session with a key set to External used the section's own input there; it listens to the sidechain now, and hears
+  silence while nothing is connected, as the VST3 does. Set such a key to Internal to keep the old sound.
+- External key: every section of a band reacts in step with the key. A section after others reacted early, by their delay
+  (4 to 8 ms at the defaults, nothing with Zero Latency on). The internal key is unchanged.
+- Changing the band count, the crossover slope or Zero Latency during playback no longer mutes the output for a moment: the
+  old and the new setting cross-fade, and where the plugin's latency changes, the sound dips for 10 ms.
+- After such a change every section carries on with the gain it had, where it started again at rest: behind a Compressor at
+  work the sound was up to 10 dB too loud until the attack had passed, and a Gate with a slow attack closed for a moment.
+- VST3, CLAP and Audio Unit: a render that starts the moment a session opens (a render queue, the command line) is in time
+  with any setting of Zero Latency and Look-Ahead. It was shifted by the difference from the defaults (10 ms with Zero
+  Latency on, in the VST3 more), and in the Audio Unit it could jump into place in the middle.
+- Key Boost: a sudden jump in frequency (such as 10 kHz to 100 Hz with 6 dB of boost) no longer makes a section react to
+  a level that is not there, and fast jumping no longer stops the section until it is reset. Turned up again from 0 dB, it
+  no longer starts with the level of the moment it was turned off, which could keep a Compressor at work or a Gate open
+  for seconds. Fixed settings sound the same. While Key Boost, Boost Freq or Boost Q move, a section can react differently
+  from 1.0.1.
+- Audio Unit, AAX and LV2: the first moment of playback or a render runs on the session's settings, where it could run on
+  the defaults.
+- Audio Unit: a change made before the host starts the audio is kept in the saved session.
+- AAX: the external key stays in step in host blocks over 2048 samples.
 - VST3: a value sent at the first sample of playback or a render is in place from that sample, where the first
   moments could run on the previous value.
 - An offline render no longer lets a block through unprocessed when the host saves in a loop on a busy machine.
+- macOS: the editor opens in its own colours. It opened too dark and jumped to them within a second; the LV2 stayed dark
+  until something in it was drawn again.
+- Windows: the editor keeps its size when it moves to a display with another scale.
 - Linux: the editor opens at the right size on high-resolution screens, following the host's scale.
-- Linux LV2: the editor shows its meters in REAPER, which gives the engine handle only to an editor that requires it.
+- LV2: the editor shows its meters in REAPER, which gives the engine handle only to an editor that requires it.
 - Windows: a tooltip hides when the wheel or a key changes the value, and the next one shows the new value.
 - VST3: an offline render starts on the session's settings, where the first moments could run on the defaults, and no
   raw input gets into a render.
@@ -22,8 +41,18 @@
   and Escape no longer opens a second menu.
 - Windows and Linux: a control's hover highlight clears when the pointer leaves the editor.
 - Times below 1 ms show two decimals.
+- The labels of the bands on the spectrum are easy to read in every theme, also while sound plays, and a curve no longer
+  covers the threshold label.
+- A faded switch shows which way it is set, such as the limiter's Auto Release while Clean is on. It always looked off.
+- VST3 and Audio Unit: the plugin tells the host that it rings on for a moment after the sound has ended. A render could
+  lose that moment: the last 16 ms, up to 0.5 s with a crossover at a very low frequency.
 - With Auto Gain on, playback keeps the gain it has learned from one start to the next, where every press of play
   started measuring again. Every export still starts the same, whatever was played before it.
+- With Auto Gain on, the sound no longer comes back too loud after Solo (up to 6 dB), after a pause, or after all bands
+  were muted (up to 7 dB after 5 s, 21 dB after 20 s), and the first moment after a start is no longer too loud (up to
+  5 dB). While a band is soloed the gain holds, so that band is heard at its own level, where it was brought to the level of
+  the whole mix. In a session opened with a band soloed the gain is 0 dB until Solo is off, so that band can be up to 24 dB
+  quieter or louder than in 1.0.1.
 - The audio processing needs about 1.9 times less CPU than 1.0.1, on average over the settings measured on an Apple M1.
   The sound, the meters and the latency do not change with it.
 - The editor needs about 6 times less CPU than 1.0.1 while sound plays. With no sound playing, it needs about 75 times
@@ -33,6 +62,7 @@
 - The spectrum displays show the louder of the two channels at each frequency. Sound that is only in the stereo sides was
   missing from them, and sound in one channel read 6 dB low. Mono and centred sound reads as before, wide stereo sound reads
   higher (about 4 dB when the channels have nothing in common). The sound of the plugin is unchanged.
+- Builds against OpenPluginSDK 6322633. Parameters and saved state are unchanged.
 
 ## 1.0.1 (2026-11-29)
 

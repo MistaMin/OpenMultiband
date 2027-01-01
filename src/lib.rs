@@ -217,10 +217,13 @@ pub static INFO: LazyLock<PluginInfo> = LazyLock::new(|| {
         .with_editor(true)
 });
 
+/// A CLAP host selects one by its place here, and may save that number. REAPER 7.79 always selects 0, so 0 has the
+/// sidechain. 1 and 2 are what they were in 1.0.1, which is why the stereo sidechain is there twice.
 static LAYOUTS: &[IoConfig] = &[
-    IoConfig::STEREO,
+    IoConfig { input: SpeakerLayout::Stereo, output: SpeakerLayout::Stereo, sidechain: Some(SpeakerLayout::Stereo) },
     IoConfig { input: SpeakerLayout::Stereo, output: SpeakerLayout::Stereo, sidechain: Some(SpeakerLayout::Stereo) },
     IoConfig { input: SpeakerLayout::Stereo, output: SpeakerLayout::Stereo, sidechain: Some(SpeakerLayout::Mono) },
+    IoConfig::STEREO,
 ];
 
 /// Max latency any band's 4-section chain can add: four 10 ms look-aheads + the 1.5 ms
@@ -1127,8 +1130,9 @@ impl OpenMultiband {
         });
     }
 
-    /// Last build step: the crossover (cloned from the heard chain, reset if its topology changed), the band gains
-    /// and the section fades go to the new chain. Its modules and delay lines were set up band by band.
+    /// Last build step: the crossover (cloned from the heard chain, reset if its topology changed), the band gains,
+    /// the section fades and where each section's gain stands go to the new chain. Its modules and delay lines were
+    /// set up band by band.
     fn finish_build(&mut self, new: usize, (zero, bands, slope): (bool, usize, Slope)) {
         let (src, dst) = two_chains(&mut self.chains, self.cur, new);
         dst.crossover = src.crossover.clone();
@@ -1136,12 +1140,17 @@ impl OpenMultiband {
         dst.zero = zero;
         dst.bands_active = bands;
         dst.slope = slope;
-        for (d, s) in dst.bands.iter_mut().zip(src.bands.iter()) {
+        for (b, (d, s)) in dst.bands.iter_mut().zip(src.bands.iter()).enumerate() {
             d.gain = s.gain;
             d.aud = s.aud;
             d.bypass_fade = s.bypass_fade;
-            for (ds, ss) in d.sections.iter_mut().zip(s.sections.iter()) {
+            // An added band carries on from the last old band, which had its range.
+            // shortcut: a band that takes over the range of removed bands starts from its own gain only, combine
+            // theirs when a slow attack is heard to lag after fewer bands are chosen
+            let had = &src.bands[b.min(src.bands_active - 1)];
+            for ((ds, ss), hs) in d.sections.iter_mut().zip(s.sections.iter()).zip(had.sections.iter()) {
                 ds.fade = ss.fade;
+                ds.module.follow_on(hs.module.followers());
             }
         }
     }
@@ -1294,7 +1303,6 @@ impl OpenMultiband {
                 *v = 0.0;
             }
         }
-        self.autogain.feed_raw(left, right);
 
         let mut peak_in = [0.0f32; 2];
         if n > 2 && still(self.in_gain, self.in_gain_target, self.smooth) {
@@ -1359,7 +1367,7 @@ impl OpenMultiband {
                         self.key_hist[1].peek(lag, &mut self.hold_key[1][..n]);
                     }
                 }
-                // The reported chain runs last: its phase reference is the one the taps and Delta use.
+                // The reported chain runs last: its phase reference is the one the taps, Delta and Auto Gain use.
                 let order = if cur == t.old { [t.new, t.old] } else { [t.old, t.new] };
                 for c in order {
                     if c == t.old {
@@ -1379,7 +1387,7 @@ impl OpenMultiband {
             }
         }
 
-        // Phase reference of the reported chain, delayed by its latency for the spectrum taps and Delta.
+        // Phase reference of the reported chain, delayed by its latency for the spectrum taps, Delta and Auto Gain.
         let total_lat = self.total_latency();
         for c in 0..2 {
             self.pre[c][..n].copy_from_slice(&self.ref_raw[c][..n]);
@@ -1496,6 +1504,10 @@ impl OpenMultiband {
         }
         self.shared.peaks(peak_in, peak_out);
         self.autogain.feed_out(left, right);
+        // While Solo hides a band, what is heard is not the processing Auto Gain has to match.
+        let chain = &self.chains[self.cur];
+        let bands = &chain.bands[..chain.bands_active];
+        self.autogain.hold = bands.iter().any(|b| b.solo) && bands.iter().any(|b| !b.solo);
 
         if self.delta_mix != 0.0 || delta_to != 0.0 {
             for i in 0..n {
@@ -1511,6 +1523,14 @@ impl OpenMultiband {
                 right[i] -= m * self.pre[1][i];
             }
         }
+        // Auto Gain compares both sides of the same moment: `pre` is in step with the output. The input itself is ahead by
+        // the latency, and that much of every sound after a silence would not count. While the input gain moves, `pre` has
+        // the gain of one latency ago: the match then gets there a little sooner, never further.
+        let raw = 1.0 / self.in_gain;
+        for p in &mut self.pre {
+            p[..n].iter_mut().for_each(|v| *v *= raw);
+        }
+        self.autogain.feed_raw(&self.pre[0][..n], &self.pre[1][..n]);
         self.autogain.apply(left, right);
         self.shared.set_auto_gain(self.autogain.gain_db());
         // ST-3: f64 crossover and delay paths can leave subnormals; hosts without FTZ must not see them.
@@ -1985,6 +2005,12 @@ mod tests {
         assert!(peak <= ceil + 0.01, "limiter peak {peak} exceeded ceiling {ceil}");
     }
 
+    /// The numbers a CLAP host may have saved (see [`LAYOUTS`]).
+    #[test]
+    fn layout_numbers_stay() {
+        assert_eq!(LAYOUTS.iter().map(|l| l.sidechain_channels()).collect::<Vec<_>>(), [2, 2, 1, 0]);
+    }
+
     #[test]
     fn zero_latency_reports_and_is_zero() {
         let mut p = OpenMultiband::default();
@@ -2070,7 +2096,8 @@ mod tests {
         p.set_param("b1.comp.threshold", -30.0);
         p.set_param("b1.comp.ratio", 10.0);
         p.set_param("b1.comp.keySource", 1.0); // External
-        p.set_param("b1.comp.keyHighPass", 100.0); // a key filter whose state NaN would poison
+        p.set_param("b1.comp.keyHighPass", 100.0); // key filters whose state NaN would poison
+        p.set_param("b1.comp.keyBoost", 6.0);
         p.prepare(48_000.0, 256, 2);
         let n = 4096;
         let quiet: Vec<f32> = (0..n).map(|i| 0.02 * (i as f32 * 0.01).sin()).collect();
@@ -2121,6 +2148,40 @@ mod tests {
             block(&mut played, &mut l, &mut r);
         }
         assert_eq!(bounce(&mut played), bounce(&mut fresh()), "a bounce after reset must not depend on what played before");
+    }
+
+    /// With every section off the sound is the same on both sides, so Auto Gain has nothing to do: not with short hits and
+    /// silence between them, and not when the sound comes back after a pause.
+    #[test]
+    fn auto_gain_leaves_an_unchanged_sound_alone() {
+        let hits = |t: f32, decay: f32| if t % 0.5 < 0.3 { 0.5 * (t % 0.5 / -decay).exp() } else { 0.0 };
+        let level = |sound: &str, t: f32| match sound {
+            "hits of 5 ms" => hits(t, 0.005),
+            "hits of 30 ms" => hits(t, 0.03),
+            _ => if (3.0..13.0).contains(&t) { 0.0 } else { 0.25 },
+        };
+        for (setting, params) in [
+            ("as it opens", &[][..]),
+            ("with Zero Latency", &[("zeroLatency", 1.0)]),
+            ("with an input gain", &[("input", 12.0), ("output", -12.0)]),
+            ("with six bands", &[("bandCount", 5.0)]),
+        ] {
+            for sound in ["hits of 5 ms", "hits of 30 ms", "a pause"] {
+                let mut p = OpenMultiband::default();
+                disable_all_dynamics(&mut p);
+                params.iter().for_each(|(id, v)| assert!(p.set_param(id, *v), "{id}"));
+                p.set_param("autoGain", 1.0);
+                p.prepare(48_000.0, 64, 2);
+                let mut worst = 0.0f32;
+                for b in 0..11_000 {
+                    let mut l: Vec<f32> = (b * 64..b * 64 + 64).map(|i| level(sound, i as f32 / 48_000.0) * (i as f32 * 0.13).sin()).collect();
+                    let mut r = l.clone();
+                    block(&mut p, &mut l, &mut r);
+                    worst = worst.max(p.autogain.gain_db().abs());
+                }
+                assert!(worst < 0.01, "{setting}, {sound}: {worst} dB");
+            }
+        }
     }
 
     #[test]
@@ -2478,6 +2539,63 @@ mod tests {
         }
         assert!(reduced, "the limiter must be reducing gain at the switch");
         assert!(worst_after <= worst_before * 1.1, "step across the switch {worst_after} vs steady {worst_before}");
+    }
+
+    /// The sections of the new stack carry on from the old ones: started at rest, a slow compressor would be up to
+    /// 9 dB too loud after a switch and a slow gate closed. One section at a time, with a steady tone in band 3, or in
+    /// the range that goes from band 4 to the new band 5.
+    #[test]
+    fn a_switch_keeps_the_gain_of_every_section() {
+        let n = 64;
+        type Settings = &'static [(&'static str, f32)];
+        let sections: [(&str, f32, Settings); 6] = [
+            ("comp", 0.25, &[("threshold", -30.0), ("attack", 100.0)]),
+            ("comp", 0.25, &[("threshold", -30.0), ("detector", 1.0), ("rmsWindow", 300.0)]),
+            ("gate", 0.25, &[("attack", 100.0)]),
+            ("gate", 0.25, &[("detector", 1.0), ("rmsWindow", 300.0), ("threshold", -20.0)]),
+            ("deexp", 0.003, &[("attack", 100.0), ("floor", -90.0)]),
+            ("decomp", 0.25, &[("attack", 100.0)]),
+        ];
+        for (section, amp, settings) in sections {
+            for (param, from, to, khz) in [
+                ("zeroLatency", 0.0, 1.0, 1.5),
+                ("zeroLatency", 1.0, 0.0, 1.5),
+                ("bandCount", 3.0, 5.0, 1.5),
+                ("bandCount", 3.0, 5.0, 10.5),
+                ("xoverSlope", 1.0, 2.0, 1.5),
+            ] {
+                let mut p = OpenMultiband::default();
+                disable_all_dynamics(&mut p);
+                for (id, v) in settings.iter().chain(&[("on", 1.0)]) {
+                    for b in 1..=MAX_BANDS {
+                        assert!(p.set_param(&format!("b{b}.{section}.{id}"), *v), "{section}.{id}");
+                    }
+                }
+                p.set_param(param, from);
+                p.prepare(48_000.0, n, 2);
+                // Whole periods in every block, so each block reads the same level.
+                let level = |p: &mut OpenMultiband| {
+                    let mut l: Vec<f32> = (0..n).map(|i| amp * (std::f32::consts::TAU * khz * i as f32 / 48.0).sin()).collect();
+                    let mut r = l.clone();
+                    block(p, &mut l, &mut r);
+                    10.0 * (l.iter().map(|v| v * v).sum::<f32>() / n as f32).max(1e-18).log10()
+                };
+                let before = (0..2250).map(|_| level(&mut p)).last().unwrap_or(0.0);
+                p.set_param(param, to);
+                let (mut high, mut low, mut settled) = (f32::MIN, f32::MAX, 0.0);
+                for _ in 0..1500 {
+                    settled = level(&mut p);
+                    high = high.max(settled);
+                    // The switch itself dips the level: only what follows it counts as too quiet.
+                    if p.switches == 1 && p.trans.is_none() {
+                        low = low.min(settled);
+                    }
+                }
+                let what = format!("{section} {settings:?}, {khz} kHz, {param} {from} -> {to}: {before} dB before, {settled} dB in the end");
+                assert!(high < before.max(settled) + 1.5, "{what}, up to {high} dB between");
+                assert!(low > before.min(settled) - 1.5, "{what}, down to {low} dB between");
+            }
+        }
     }
 
     /// Latency that shrinks (4 -> 3 bands, the 10 ms look-ahead band goes): the heard stack plays bit for bit until

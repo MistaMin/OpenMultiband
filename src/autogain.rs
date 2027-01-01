@@ -16,6 +16,8 @@ const SNAP: f32 = 2e-4;
 pub const RANGE_DB: f32 = 24.0;
 /// Below this K-weighted power (about -60 LUFS) a side counts as quiet: the gain is held.
 const QUIET: f64 = 1e-6;
+/// How soon a side is noticed to be quiet, seconds.
+const QUIET_S: f64 = 0.02;
 
 /// BS.1770 K-weighting: high shelf, then high-pass, as biquad `[b0, b1, b2, a1, a2]`.
 fn k_weighting(sr: f64) -> ([f64; 5], [f64; 5]) {
@@ -97,15 +99,17 @@ struct Power {
     c: [[Lane; 5]; 2],
     z: [[Lane; 2]; 2],
     avg: f64,
+    /// The same over `QUIET_S`: is there sound now?
+    now: f64,
 }
 
 impl Power {
     fn new(sr: f64) -> Self {
         let (s1, s2) = k_weighting(sr);
-        Self { c: [s1.map(Lane::of), s2.map(Lane::of)], z: Default::default(), avg: 0.0 }
+        Self { c: [s1.map(Lane::of), s2.map(Lane::of)], z: Default::default(), avg: 0.0, now: 0.0 }
     }
 
-    fn feed(&mut self, l: &[f32], r: &[f32], coef: f64) {
+    fn feed(&mut self, l: &[f32], r: &[f32], [coef, soon]: [f64; 2]) {
         let mut z = self.z;
         for (&l, &r) in l.iter().zip(r) {
             let ok = |x: f32| if x.is_finite() { f64::from(x) } else { 0.0 }; // ST-2: NaN would freeze the gain
@@ -125,6 +129,10 @@ impl Power {
             if self.avg < 1e-30 {
                 self.avg = 0.0;
             }
+            self.now += (sum - self.now) * soon;
+            if self.now < 1e-30 {
+                self.now = 0.0;
+            }
         }
         self.z = z;
     }
@@ -133,11 +141,15 @@ impl Power {
 pub struct AutoGain {
     raw: Power,
     out: Power,
-    avg_coef: f64,
+    coefs: [f64; 2],
+    /// Both averages at the last moment that counted.
+    kept: [f64; 2],
     glide: f32,
     gain: f32,
     gain_target: f32,
     pub on: bool,
+    /// Nothing counts while this is set (Solo).
+    pub hold: bool,
 }
 
 impl AutoGain {
@@ -146,11 +158,13 @@ impl AutoGain {
         Self {
             raw: Power::new(sr),
             out: Power::new(sr),
-            avg_coef: 1.0 - (-1.0 / (AVG_S * sr)).exp(),
+            coefs: [AVG_S, QUIET_S].map(|t| 1.0 - (-1.0 / (t * sr)).exp()),
+            kept: [0.0; 2],
             glide: 1.0 - (-1.0 / (GLIDE_S * sample_rate)).exp(),
             gain: 1.0,
             gain_target: 1.0,
             on,
+            hold: false,
         }
     }
 
@@ -159,9 +173,9 @@ impl AutoGain {
         20.0 * self.gain.max(1e-6).log10()
     }
 
-    /// The plugin's input before the input gain: the loudness matched.
+    /// The plugin's input before the input gain, in step with the output: the loudness matched.
     pub fn feed_raw(&mut self, l: &[f32], r: &[f32]) {
-        self.raw.feed(l, r, self.avg_coef);
+        self.raw.feed(l, r, self.coefs);
     }
 
     /// Turns the output into what is heard, in place.
@@ -173,11 +187,18 @@ impl AutoGain {
 
     /// The output whose loudness is matched (with Delta on: the output before the difference).
     pub fn feed_out(&mut self, l: &[f32], r: &[f32]) {
-        self.out.feed(l, r, self.avg_coef);
+        self.out.feed(l, r, self.coefs);
     }
 
     /// Applies the matching gain, in place.
     pub fn apply(&mut self, l: &mut [f32], r: &mut [f32]) {
+        // Only moments with sound on both sides count. An average that falls through a mute or a pause
+        // turns the gain up by as much, and the sound comes back that much too loud.
+        if self.hold || self.raw.now <= QUIET || self.out.now <= QUIET {
+            [self.raw.avg, self.out.avg] = self.kept;
+        } else {
+            self.kept = [self.raw.avg, self.out.avg];
+        }
         if self.on {
             if self.raw.avg > QUIET && self.out.avg > QUIET {
                 let db = (10.0 * (self.raw.avg / self.out.avg).log10()) as f32;
@@ -223,6 +244,22 @@ mod tests {
         assert!((ag.gain_db() + 9.0).abs() < 0.05, "{}", ag.gain_db());
         let peak = last.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!((peak - 0.1).abs() < 0.002, "{peak}");
+    }
+
+    /// The output alone goes silent for 20 s (a mute, a closed gate): the gain waits for it.
+    #[test]
+    fn holds_while_the_output_is_silent() {
+        let mut ag = AutoGain::new(48_000.0, true);
+        let mut worst = 0.0f32;
+        for b in 0..4000 {
+            let x: Vec<f32> = (b * 480..b * 480 + 480).map(|i| 0.1 * (i as f32 * 0.07).sin()).collect();
+            ag.feed_raw(&x, &x);
+            let mut l = if (1000..3000).contains(&b) { vec![0.0; 480] } else { x };
+            let mut r = l.clone();
+            ag.process(&mut l, &mut r);
+            worst = worst.max(ag.gain_db().abs());
+        }
+        assert!(worst < 0.3, "{worst} dB after 20 s without output");
     }
 
     #[test]

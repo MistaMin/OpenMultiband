@@ -6,7 +6,7 @@ set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SDK="$(cd "$ROOT/../../Dependencies/OpenPluginSDK" && pwd)"
 # GoodLookin DRI comes with the SDK, in its tree (crates/goodlookindri).
-SDK_REV=5fd88a8a5536e1261b99f20ff348a437a6c8e50b
+SDK_REV=63226331047f672ac1e68f6124188a83c9020d58
 
 find_sdk() {
   if [ -n "$1" ] && [ -d "$1" ]; then echo "$1"; return 0; fi
@@ -30,6 +30,6 @@ VERSION="${VERSION%%-*}"
 
 "$SDK/scripts/build_plugin.sh" --manifest-path "$ROOT/Cargo.toml" --name OpenMultiband --version "$VERSION" \
   --bundle-id com.opengrid.openmultiband --manufacturer OpenGrid --au-subtype OMbd --au-manufacturer Ogrd \
-  --ttl-bin lv2_ttl --editor --aax-pages --formats "$FORMATS" --archs universal \
+  --ttl-bin lv2_ttl --editor --tail --aax-pages --formats "$FORMATS" --archs universal \
   --vst3-sdk "$VST3_SDK" --au-sdk "$AU_SDK" ${AAX_SDK:+--aax-sdk "$AAX_SDK"} \
   --out "$ROOT/dist" --work-dir "$ROOT/build"

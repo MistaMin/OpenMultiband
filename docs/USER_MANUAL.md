@@ -63,11 +63,11 @@ Click **LINK** in the band bar to edit matching parameters across all active ban
 | Control | What it does |
 |---|---|
 | Input Gain, Output Gain | Level into the crossover and out of the Master Limiter, -24 to 24 dB |
-| Bands | Active crossover band count, 1 to 6 (default 4). Switching dips output smoothly for 5 ms |
+| Bands | Active crossover band count, 1 to 6 (default 4). Switching cross-fades from the old bands to the new ones; where the latency changes, the sound dips for 10 ms instead |
 | Crossover Slope | Minimum-phase Linkwitz-Riley slope: 12 dB, 24 dB (default), or 48 dB per octave |
 | Crossover 1 to 5 | Split frequencies from 20.0 Hz to 20.0 kHz (defaults: 120 Hz, 750 Hz, 3.00 kHz, 8.00 kHz, 14.0 kHz) |
 | Zero Latency | Drops every section's look-ahead so the plugin reports 0 samples latency. Sections react from the first sample of a peak instead of looking ahead |
-| Auto Gain | Matches output loudness to the input (BS.1770 weighting, three-second average, up to ±24 dB). A listening aid: switch off before printing |
+| Auto Gain | Matches output loudness to the input (BS.1770 weighting, three-second average, up to ±24 dB). It holds its gain while a band is soloed, so that band is heard at its own level. A listening aid: switch off before printing |
 | Delta | Plays only what the dynamics changed: output minus the all-pass-matched, latency-aligned input. Switch off before printing |
 
 ## Controls common to every per-band section
@@ -78,12 +78,12 @@ Click **LINK** in the band bar to edit matching parameters across all active ban
 | Ratio | Slope of the static transfer curve beyond the threshold |
 | Knee | Width in dB of the soft knee, centred on the threshold |
 | Attack, Release | Speed toward more and less gain change |
-| Auto Attack, Auto Release | Adapts timing to the programme: faster on short transients, slower on sustained material |
+| Auto Attack, Auto Release | Scales Attack and Release by how much gain the section has been changing lately: little makes them shorter, much makes them longer. The Compressor and the Decompressor work on loud sound, so there they are shorter after a short peak than in sustained sound; the Gate / Expander and the De-Expander work on quiet sound, so there it is the other way round |
 | Look-Ahead | Delays audio so gain lands on a transient's first sample (0 to 10 ms). Adds latency; bypassed under Zero Latency |
 | Stereo Link | 100% links L/R detection; 0% detects left and right channels independently |
 | Detector | Peak or RMS (plus Transient on the Decompressor) |
 | RMS Window | Averaging window of the RMS detector |
-| Key Source | Internal (the band's own input) or External (the plugin's sidechain bus, where the host provides one) |
+| Key Source | Internal (the band's own input) or External (the plugin's sidechain bus, where the host provides one; with nothing connected the section can hear silence) |
 | Key HP, Key LP | High-pass and low-pass filters on the key signal |
 | Key Boost, Boost Freq, Boost Q | Bell filter on the key signal to emphasise or de-emphasise a frequency band (works simultaneously with Key HP and Key LP) |
 
@@ -127,8 +127,9 @@ is left untouched so background noise is not lifted.
 
 A broadband peak limiter running after the bands sum, keeping output under **Ceiling** while **Threshold**
 sets drive. **Clean** (on by default) holds reduction across bass cycles (up to **Bass Hold**) to prevent low-frequency
-waveform modulation and adapts release from programme crest factor. With **Clean** off, **Release** and
-**Auto Release** apply directly.
+waveform modulation and adapts release from programme crest factor. With **Clean** off, **Release** applies, and
+**Auto Release** makes it longer in dense sound (up to 4 times) and shorter in spiky sound (down to a quarter).
+**Auto Attack** works as in the Compressor.
 
 ## Formats and hosts
 
@@ -136,7 +137,7 @@ waveform modulation and adapts release from programme crest factor. With **Clean
 - **Windows 10 or later (x64):** VST3, CLAP and LV2.
 - **Linux (x86_64):** VST3, CLAP and LV2.
 - No standalone application is included in this release.
-- macOS builds were verified in REAPER (VST3, CLAP, Audio Unit), OpenGrid9 (VST3, Audio Unit, LV2), and Pro Tools Studio 2025.10 (AAX), plus `auval`, `clap-validator`, `pluginval` (strictness 10), and `AAX Validator`. Logic Pro and Studio One have not been tested. Windows and Linux binaries are built by GitHub Actions and pass the automated tests only (not yet verified in a Windows or Linux DAW).
+- macOS builds were verified in REAPER (VST3, CLAP, Audio Unit, LV2), OpenGrid9 (VST3, Audio Unit, LV2), and Pro Tools Studio 2025.10 (AAX), plus `auval`, `clap-validator`, `pluginval` (strictness 10), and `AAX Validator`. Logic Pro and Studio One have not been tested. Windows and Linux binaries are built by GitHub Actions and pass the automated tests only (not yet verified in a Windows or Linux DAW).
 
 ## Licence
 

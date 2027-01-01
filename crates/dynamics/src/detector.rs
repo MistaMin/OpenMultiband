@@ -19,7 +19,7 @@ pub struct Detector {
     hp: [Biquad; 2],
     lp: [Biquad; 2],
     boost: crate::keyboost::KeyBoost,
-    ms: [f64; 2],
+    pub ms: [f64; 2],
     hold: [BlockMax; 2],
     db: [Memo; 2],
     hold_len: usize,

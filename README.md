@@ -9,24 +9,25 @@ By OpenGrid.
 |---|---|---|---|
 | ![Band Link](docs/images/4band-comp-link-light.png) | ![3D view](docs/images/4band-3d-dark.png) | ![6-band Decompressor](docs/images/6band-decomp-graphite.png) | ![Master Limiter](docs/images/4band-limiter-dark.png) |
 
-## Version 1.0.1
+## Version 1.0.2
 
-- Bug-fix release: safer handling of empty host calls and bad sidechain samples, a full reset of Auto Gain, Delta
-  and the band fades, and editor fixes for crossed crossover handles and Band Link drags. See the [changelog](CHANGELOG.md).
+- 1.0.2: a sidechain input in the CLAP from the start, the external key in step with every section, renders that are in
+  time when they start the moment a session opens, and about half the CPU load. Parameters and saved sessions are the
+  same as in 1.0.1. See the [changelog](CHANGELOG.md).
 - 1-to-6-band minimum-phase all-pass-matched Linkwitz-Riley crossover (12, 24 or 48 dB/oct) with draggable split handles.
 - Four sections per band in signal order (Decompressor, Gate / Expander, Compressor and De-Expander), Band Link and a
   post-sum broadband Master Limiter, with Zero Latency, BS.1770 Auto Gain and phase-matched Delta listening mode.
 
 ## Download
 
-From the [1.0.1 release](https://github.com/MistaMin/OpenMultiband/releases/tag/v1.0.1):
+From the [1.0.2 release](https://github.com/MistaMin/OpenMultiband/releases/tag/v1.0.2):
 
 | Download | System | Formats |
 |---|---|---|
-| [`OpenMultiband-1.0.1-macos.pkg`](https://github.com/MistaMin/OpenMultiband/releases/download/v1.0.1/OpenMultiband-1.0.1-macos.pkg) | macOS 11 or later, Apple silicon and Intel (universal) | VST3, Audio Unit, CLAP, LV2, AAX |
-| [`OpenMultiband-1.0.1-windows-x64-setup.exe`](https://github.com/MistaMin/OpenMultiband/releases/download/v1.0.1/OpenMultiband-1.0.1-windows-x64-setup.exe) | Windows 10 or later, x64 | VST3, CLAP, LV2 |
-| [`OpenMultiband-1.0.1-linux-x86_64.tar.gz`](https://github.com/MistaMin/OpenMultiband/releases/download/v1.0.1/OpenMultiband-1.0.1-linux-x86_64.tar.gz) | Linux x86_64 (glibc 2.35+) | VST3, CLAP, LV2 |
-| [`OpenMultiband-User-Manual.pdf`](https://github.com/MistaMin/OpenMultiband/releases/download/v1.0.1/OpenMultiband-User-Manual.pdf) | All systems | User manual and parameter reference |
+| [`OpenMultiband-1.0.2-macos.pkg`](https://github.com/MistaMin/OpenMultiband/releases/download/v1.0.2/OpenMultiband-1.0.2-macos.pkg) | macOS 11 or later, Apple silicon and Intel (universal) | VST3, Audio Unit, CLAP, LV2, AAX |
+| [`OpenMultiband-1.0.2-windows-x64-setup.exe`](https://github.com/MistaMin/OpenMultiband/releases/download/v1.0.2/OpenMultiband-1.0.2-windows-x64-setup.exe) | Windows 10 or later, x64 | VST3, CLAP, LV2 |
+| [`OpenMultiband-1.0.2-linux-x86_64.tar.gz`](https://github.com/MistaMin/OpenMultiband/releases/download/v1.0.2/OpenMultiband-1.0.2-linux-x86_64.tar.gz) | Linux x86_64 (glibc 2.35+) | VST3, CLAP, LV2 |
+| [`OpenMultiband-User-Manual.pdf`](https://github.com/MistaMin/OpenMultiband/releases/download/v1.0.2/OpenMultiband-User-Manual.pdf) | All systems | User manual and parameter reference |
 
 The macOS installer lets you choose any combination of VST3, Audio Unit, CLAP, LV2 and AAX, and installs the manual
 and licences into `/Library/Application Support/OpenMultiband`. It is signed with Developer ID and notarized by Apple;

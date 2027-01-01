@@ -366,7 +366,7 @@ impl SlideMax {
 ///   (exponential decay, time constant = release time, 8.686 dB per time constant).
 #[derive(Clone, Copy, Default)]
 pub struct Follower {
-    p: f64,
+    pub p: f64,
     hold: u32,
 }
 

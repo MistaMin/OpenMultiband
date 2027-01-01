@@ -672,6 +672,15 @@ impl Module for Decompressor {
         self.update();
     }
 
+    fn followers(&self) -> [f64; 4] {
+        [self.fol[0].p, self.fol[1].p, self.ms[0], self.ms[1]]
+    }
+
+    fn follow_on(&mut self, [l, r, ms_l, ms_r]: [f64; 4]) {
+        (self.fol[0].p, self.fol[1].p) = (l, r);
+        self.ms = [ms_l, ms_r];
+    }
+
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.run(left, right, None);
     }
