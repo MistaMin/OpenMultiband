@@ -83,7 +83,7 @@ Click **LINK** in the band bar to edit matching parameters across all active ban
 | Stereo Link | 100% links L/R detection; 0% detects left and right channels independently |
 | Detector | Peak or RMS (plus Transient on the Decompressor) |
 | RMS Window | Averaging window of the RMS detector |
-| Key Source | Internal (the band's own input) or External (the plugin's sidechain bus, where the host provides one) |
+| Key Source | Internal (the band's own input) or External (the plugin's sidechain bus, where the host provides one; with nothing connected the section can hear silence) |
 | Key HP, Key LP | High-pass and low-pass filters on the key signal |
 | Key Boost, Boost Freq, Boost Q | Bell filter on the key signal to emphasise or de-emphasise a frequency band (works simultaneously with Key HP and Key LP) |
 

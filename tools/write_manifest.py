@@ -15,7 +15,7 @@ from pathlib import Path
 
 NAME = "OpenMultiband"
 HIGHLIGHTS = [
-    "Bug-fix release: empty host calls, bad sidechain samples, full reset, crossed handles, Band Link drags",
+    "Sidechain input in the CLAP from the start, external key in step with every section, about half the CPU load",
     "1-to-6-band all-pass-matched Linkwitz-Riley crossover (12, 24 or 48 dB/oct)",
     "Decompressor, Gate / Expander, Compressor and De-Expander per band plus global Master Limiter",
     "Band Link adjusts matching controls across all active bands together from any band",
