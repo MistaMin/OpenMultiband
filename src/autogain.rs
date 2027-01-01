@@ -173,7 +173,7 @@ impl AutoGain {
         20.0 * self.gain.max(1e-6).log10()
     }
 
-    /// The plugin's input before the input gain: the loudness matched.
+    /// The plugin's input before the input gain, in step with the output: the loudness matched.
     pub fn feed_raw(&mut self, l: &[f32], r: &[f32]) {
         self.raw.feed(l, r, self.coefs);
     }
@@ -246,27 +246,20 @@ mod tests {
         assert!((peak - 0.1).abs() < 0.002, "{peak}");
     }
 
-    /// The output goes silent while the input plays on (a mute, a closed gate), then both pause and the output
-    /// comes back 10 ms after the input (look-ahead): the gain waits for the sound.
+    /// The output alone goes silent for 20 s (a mute, a closed gate): the gain waits for it.
     #[test]
-    fn holds_while_a_side_is_silent() {
+    fn holds_while_the_output_is_silent() {
         let mut ag = AutoGain::new(48_000.0, true);
-        let n = 480;
-        let mut late = vec![0.0f32; n];
-        let mut worst = [0.0f32; 2];
-        for b in 0..8000 {
-            let (mute, pause) = ((1000..3000).contains(&b), (4000..7000).contains(&b));
-            let x: Vec<f32> = (0..n).map(|i| if pause { 0.0 } else { 0.1 * ((b * n + i) as f32 * 0.07).sin() }).collect();
+        let mut worst = 0.0f32;
+        for b in 0..4000 {
+            let x: Vec<f32> = (b * 480..b * 480 + 480).map(|i| 0.1 * (i as f32 * 0.07).sin()).collect();
             ag.feed_raw(&x, &x);
-            let mut l = if mute { vec![0.0; n] } else { late };
+            let mut l = if (1000..3000).contains(&b) { vec![0.0; 480] } else { x };
             let mut r = l.clone();
             ag.process(&mut l, &mut r);
-            let w = &mut worst[usize::from(b >= 4000)];
-            *w = w.max(ag.gain_db().abs());
-            late = x;
+            worst = worst.max(ag.gain_db().abs());
         }
-        assert!(worst[0] < 0.5, "{} dB after 20 s without output", worst[0]);
-        assert!(worst[1] < 0.5, "{} dB after a pause of 30 s", worst[1]);
+        assert!(worst < 0.3, "{worst} dB after 20 s without output");
     }
 
     #[test]

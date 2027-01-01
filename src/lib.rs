@@ -1303,7 +1303,6 @@ impl OpenMultiband {
                 *v = 0.0;
             }
         }
-        self.autogain.feed_raw(left, right);
 
         let mut peak_in = [0.0f32; 2];
         if n > 2 && still(self.in_gain, self.in_gain_target, self.smooth) {
@@ -1368,7 +1367,7 @@ impl OpenMultiband {
                         self.key_hist[1].peek(lag, &mut self.hold_key[1][..n]);
                     }
                 }
-                // The reported chain runs last: its phase reference is the one the taps and Delta use.
+                // The reported chain runs last: its phase reference is the one the taps, Delta and Auto Gain use.
                 let order = if cur == t.old { [t.new, t.old] } else { [t.old, t.new] };
                 for c in order {
                     if c == t.old {
@@ -1388,7 +1387,7 @@ impl OpenMultiband {
             }
         }
 
-        // Phase reference of the reported chain, delayed by its latency for the spectrum taps and Delta.
+        // Phase reference of the reported chain, delayed by its latency for the spectrum taps, Delta and Auto Gain.
         let total_lat = self.total_latency();
         for c in 0..2 {
             self.pre[c][..n].copy_from_slice(&self.ref_raw[c][..n]);
@@ -1524,6 +1523,14 @@ impl OpenMultiband {
                 right[i] -= m * self.pre[1][i];
             }
         }
+        // Auto Gain compares both sides of the same moment: `pre` is in step with the output. The input itself is ahead by
+        // the latency, and that much of every sound after a silence would not count. While the input gain moves, `pre` has
+        // the gain of one latency ago: the match then gets there a little sooner, never further.
+        let raw = 1.0 / self.in_gain;
+        for p in &mut self.pre {
+            p[..n].iter_mut().for_each(|v| *v *= raw);
+        }
+        self.autogain.feed_raw(&self.pre[0][..n], &self.pre[1][..n]);
         self.autogain.apply(left, right);
         self.shared.set_auto_gain(self.autogain.gain_db());
         // ST-3: f64 crossover and delay paths can leave subnormals; hosts without FTZ must not see them.
@@ -2141,6 +2148,40 @@ mod tests {
             block(&mut played, &mut l, &mut r);
         }
         assert_eq!(bounce(&mut played), bounce(&mut fresh()), "a bounce after reset must not depend on what played before");
+    }
+
+    /// With every section off the sound is the same on both sides, so Auto Gain has nothing to do: not with short hits and
+    /// silence between them, and not when the sound comes back after a pause.
+    #[test]
+    fn auto_gain_leaves_an_unchanged_sound_alone() {
+        let hits = |t: f32, decay: f32| if t % 0.5 < 0.3 { 0.5 * (t % 0.5 / -decay).exp() } else { 0.0 };
+        let level = |sound: &str, t: f32| match sound {
+            "hits of 5 ms" => hits(t, 0.005),
+            "hits of 30 ms" => hits(t, 0.03),
+            _ => if (3.0..13.0).contains(&t) { 0.0 } else { 0.25 },
+        };
+        for (setting, params) in [
+            ("as it opens", &[][..]),
+            ("with Zero Latency", &[("zeroLatency", 1.0)]),
+            ("with an input gain", &[("input", 12.0), ("output", -12.0)]),
+            ("with six bands", &[("bandCount", 5.0)]),
+        ] {
+            for sound in ["hits of 5 ms", "hits of 30 ms", "a pause"] {
+                let mut p = OpenMultiband::default();
+                disable_all_dynamics(&mut p);
+                params.iter().for_each(|(id, v)| assert!(p.set_param(id, *v), "{id}"));
+                p.set_param("autoGain", 1.0);
+                p.prepare(48_000.0, 64, 2);
+                let mut worst = 0.0f32;
+                for b in 0..11_000 {
+                    let mut l: Vec<f32> = (b * 64..b * 64 + 64).map(|i| level(sound, i as f32 / 48_000.0) * (i as f32 * 0.13).sin()).collect();
+                    let mut r = l.clone();
+                    block(&mut p, &mut l, &mut r);
+                    worst = worst.max(p.autogain.gain_db().abs());
+                }
+                assert!(worst < 0.01, "{setting}, {sound}: {worst} dB");
+            }
+        }
     }
 
     #[test]

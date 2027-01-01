@@ -28,6 +28,8 @@ impl KeyBoost {
     pub fn set(&mut self, freq: f32, gain_db: f32, q: f32, sr: f64) {
         self.on = gain_db.abs() > 1e-3;
         if !self.on {
+            // Off, the states stand still: the next boost would start with the level of this moment.
+            self.clear();
             return;
         }
         let f = (freq as f64).clamp(10.0, 0.45 * sr);
@@ -91,6 +93,9 @@ mod tests {
         assert!(gain_at(&mut b, 15_000.0, sr).abs() < 0.5);
         b.set(2_000.0, 0.0, 2.0, sr);
         assert_eq!(b.run(0, 0.123), 0.123);
+        // On again in silence: nothing of what it heard before.
+        b.set(2_000.0, 12.0, 2.0, sr);
+        assert_eq!(b.run(0, 0.0), 0.0);
     }
 
     /// The RBJ peaking biquad this band is defined by.
