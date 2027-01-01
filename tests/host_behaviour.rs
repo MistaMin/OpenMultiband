@@ -170,3 +170,52 @@ fn a_new_rate_forgets_what_auto_gain_has_learned_and_the_switch_does_not() {
     }
     assert!(quiet_pass(&mut plugin) == quiet_pass(&mut fresh), "after a change of sample rate");
 }
+
+/// Four tones, one in each band, for `blocks` blocks of 512. The level of the output, dB.
+fn four_tones(plugin: &mut OpenMultiband, amp: f32, blocks: usize) -> f32 {
+    let mut power = 0.0f64;
+    for _ in 0..blocks {
+        // Whole periods in a block, so blocks join without a step.
+        let tone = |i: usize| [1.0, 4.0, 16.0, 64.0].iter().map(|k| amp * (std::f32::consts::TAU * k * i as f32 / 512.0).sin()).sum();
+        let mut buffers = vec![(0..512).map(tone).collect::<Vec<f32>>(); 2];
+        run(plugin, &mut buffers, 512);
+        power += buffers[0].iter().map(|v| f64::from(v * v)).sum::<f64>();
+    }
+    10.0 * (power / (blocks * 512) as f64 + 1e-30).log10() as f32
+}
+
+/// Solo, Mute and a pause are not processing that Auto Gain has to match: the sound comes back as loud as it was,
+/// and a soloed band is heard at its own level.
+#[test]
+fn solo_mute_and_pauses_do_not_turn_auto_gain_up() {
+    let mutes = ["b1.mute", "b2.mute", "b3.mute", "b4.mute"];
+    for (what, ids, amp) in [("Solo", &["b4.solo"][..], 0.05), ("Mute", &mutes[..], 0.05), ("a pause", &[][..], 0.0)] {
+        let mut plugin = OpenMultiband::default();
+        plugin.set_param("autoGain", 1.0);
+        plugin.prepare(48000.0, 512, 2);
+        four_tones(&mut plugin, 0.05, 600);
+        let before = four_tones(&mut plugin, 0.05, 20);
+        ids.iter().for_each(|id| assert!(plugin.set_param(id, 1.0), "{id}"));
+        four_tones(&mut plugin, amp, 1000);
+        let during = four_tones(&mut plugin, amp, 20);
+        ids.iter().for_each(|id| assert!(plugin.set_param(id, 0.0), "{id}"));
+        let after = four_tones(&mut plugin, 0.05, 20);
+        assert!((after - before).abs() < 1.0, "{what}: {after} dB after 10 s, {before} dB before");
+        // One of four equal tones: 6 dB less than all of them.
+        assert!(what != "Solo" || (during - before + 6.0).abs() < 1.0, "soloed band: {during} dB, all four {before} dB");
+    }
+}
+
+/// Solo on every band hides nothing, so Auto Gain goes on matching.
+#[test]
+fn auto_gain_works_on_while_solo_hides_no_band() {
+    let mut plugin = auto_gain_12_db_too_loud();
+    for b in 1..=4 {
+        assert!(plugin.set_param(&format!("b{b}.solo"), 1.0));
+    }
+    for _ in 0..5 {
+        quiet_pass(&mut plugin);
+    }
+    let peak = quiet_pass(&mut plugin).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak < 0.04, "{peak}, the input has 0.02 and without the learned gain it is 0.08");
+}

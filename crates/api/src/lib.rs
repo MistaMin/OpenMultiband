@@ -117,6 +117,15 @@ pub trait Module: Send {
     /// default ignores it (for modules that never add latency).
     fn set_zero_latency(&mut self, _on: bool) {}
 
+    /// Where the followers stand, for `follow_on`: gain or level, then the RMS average, each left and right.
+    fn followers(&self) -> [f64; 4] {
+        [0.0; 4]
+    }
+
+    /// After a reset: carries on from the `followers` of another instance, so that changing over to this one
+    /// does not start with the gain at rest. Never allocates. The default ignores it.
+    fn follow_on(&mut self, _from: [f64; 4]) {}
+
     /// The largest gain the module ADDED in the block just processed, dB, positive (upward
     /// expanders and compressors). 0 for modules that only turn gain down.
     fn lift_db(&self) -> f32 {

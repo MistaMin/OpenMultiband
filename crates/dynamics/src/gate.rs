@@ -296,6 +296,15 @@ impl Module for Gate {
         self.update();
     }
 
+    fn followers(&self) -> [f64; 4] {
+        [self.gain[0].g, self.gain[1].g, self.det.ms[0], self.det.ms[1]]
+    }
+
+    fn follow_on(&mut self, [l, r, ms_l, ms_r]: [f64; 4]) {
+        self.gain = [GainFollower { g: l }, GainFollower { g: r }];
+        self.det.ms = [ms_l, ms_r];
+    }
+
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.run(left, right, None);
     }
