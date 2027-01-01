@@ -2,10 +2,9 @@
 
 ## 1.0.2 (unreleased)
 
-- CLAP: the sidechain input is there from the start, so a host that never asks for another input layout (REAPER) offers
-  it for the external key. A CLAP session with a key set to External used the section's own input until now; it listens
-  to the sidechain now, and hears silence while nothing is connected, as the VST3 does. Set such a key to Internal to keep
-  the old sound.
+- CLAP: the sidechain input for the external key is there from the start, also in REAPER, which had none. Until now a
+  session with a key set to External used the section's own input there; it listens to the sidechain now, and hears
+  silence while nothing is connected, as the VST3 does. Set such a key to Internal to keep the old sound.
 - External key: every section of a band reacts in step with the key. A section after others reacted early, by their delay
   (4 to 8 ms at the defaults, nothing with Zero Latency on). The internal key is unchanged.
 - Changing the band count, the crossover slope or Zero Latency during playback no longer mutes the output for a moment: the
@@ -24,6 +23,8 @@
 - VST3: a value sent at the first sample of playback or a render is in place from that sample, where the first
   moments could run on the previous value.
 - An offline render no longer lets a block through unprocessed when the host saves in a loop on a busy machine.
+- macOS: the editor opens in its own colours. It opened too dark and jumped to them within a second; the LV2 stayed dark
+  until something in it was drawn again.
 - Windows: the editor keeps its size when it moves to a display with another scale.
 - Linux: the editor opens at the right size on high-resolution screens, following the host's scale.
 - Linux LV2: the editor shows its meters in REAPER, which gives the engine handle only to an editor that requires it.
@@ -50,7 +51,7 @@
 - The spectrum displays show the louder of the two channels at each frequency. Sound that is only in the stereo sides was
   missing from them, and sound in one channel read 6 dB low. Mono and centred sound reads as before, wide stereo sound reads
   higher (about 4 dB when the channels have nothing in common). The sound of the plugin is unchanged.
-- Builds against OpenPluginSDK 729bc5f. Parameters and saved state are unchanged.
+- Builds against OpenPluginSDK b42a9f0. Parameters and saved state are unchanged.
 
 ## 1.0.1 (2026-11-29)
 

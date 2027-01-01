@@ -5,7 +5,7 @@ No parameters, defaults or saved-state formats changed: sessions made with 1.0.1
 
 ## What is new
 
-- **CLAP with a sidechain:** the external key has its input from the start, also in hosts that never ask a plugin for another input layout (REAPER). A CLAP session with a key set to External used the section's own input until now. It listens to the sidechain now, and hears silence while nothing is connected, as the VST3 does: set such a key to Internal to keep the old sound.
+- **CLAP with a sidechain:** the external key has its input from the start, also in REAPER, which had none. Until now a session with a key set to External used the section's own input there. It listens to the sidechain now, and hears silence while nothing is connected, as the VST3 does: set such a key to Internal to keep the old sound.
 - **External key in step:** every section of a band reacts to the key at the right moment. A section after others reacted 4 to 8 ms early at the defaults. Sessions that use an external key with look-ahead on can sound different for that reason; the internal key is unchanged.
 - **Renders in time:** a render that starts the moment a session opens (a render queue, the command line) is in time in the VST3, the CLAP and the Audio Unit with any setting of Zero Latency and Look-Ahead, and starts on the session's own settings. With Auto Gain on, the first seconds of a render can sound slightly different from 1.0.1 for that reason.
 - **Changes while playing:** changing the band count, the crossover slope or Zero Latency no longer mutes the output for a moment.
@@ -13,7 +13,7 @@ No parameters, defaults or saved-state formats changed: sessions made with 1.0.1
 - **Auto Gain:** every export starts the same. A second CLAP export began with the gain learned in the first.
 - **Less work for the computer:** the audio needs about half the CPU of 1.0.1, the editor about a sixth while sound plays.
 - **Spectrum displays:** sound that is only in the stereo sides is shown, where it was missing.
-- **Editor:** labels and values are easier to read in every theme; the right size on scaled displays on Windows and Linux.
+- **Editor:** it opens in its own colours on macOS, where it opened too dark; labels and values are easier to read in every theme; the right size on scaled displays on Windows and Linux.
 
 The full list is in `CHANGELOG.md`.
 
